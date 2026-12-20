@@ -70,8 +70,6 @@ export interface DiscussionSession {
 
 export interface DiscussionMember {
   agent: DiscussionAgent;
-  muted: boolean;
-  sortOrder: number;
 }
 
 export type DiscussionRole = 'user' | 'agent' | 'system';
@@ -281,6 +279,28 @@ export function ensureDiscussionTables(): void {
     getDb().exec('ALTER TABLE discussion_agents RENAME TO agent_setting');
   }
 
+  if (tableExists('discussion_members')) {
+    const memberColumns = getDb()
+      .prepare('PRAGMA table_info(discussion_members)')
+      .all() as { name: string }[];
+    if (
+      memberColumns.some((column) => column.name === 'muted') ||
+      memberColumns.some((column) => column.name === 'sort_order')
+    ) {
+      getDb().exec(`
+        CREATE TABLE discussion_members_new (
+          session_id TEXT NOT NULL REFERENCES discussion_sessions(id) ON DELETE CASCADE,
+          agent_id   TEXT NOT NULL REFERENCES agent_setting(id) ON DELETE CASCADE,
+          PRIMARY KEY (session_id, agent_id)
+        );
+        INSERT INTO discussion_members_new (session_id, agent_id)
+          SELECT session_id, agent_id FROM discussion_members;
+        DROP TABLE discussion_members;
+        ALTER TABLE discussion_members_new RENAME TO discussion_members;
+      `);
+    }
+  }
+
   if (tableExists('discussion_sessions')) {
     const sessionColumns = getDb()
       .prepare('PRAGMA table_info(discussion_sessions)')
@@ -338,8 +358,6 @@ export function ensureDiscussionTables(): void {
     CREATE TABLE IF NOT EXISTS discussion_members (
       session_id TEXT NOT NULL REFERENCES discussion_sessions(id) ON DELETE CASCADE,
       agent_id   TEXT NOT NULL REFERENCES agent_setting(id) ON DELETE CASCADE,
-      muted      INTEGER NOT NULL DEFAULT 0,
-      sort_order INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (session_id, agent_id)
     );
 
@@ -904,7 +922,7 @@ export async function getDiscussion(id: string): Promise<DiscussionSession | nul
   return row ? toSession(row) : null;
 }
 
-/** 新建讨论，默认把所有智能体拉进群，全部未静音 */
+/** 新建讨论，默认把所有智能体拉进群 */
 export async function createDiscussion(title: string): Promise<DiscussionSession> {
   ensureDiscussionTables();
   const id = randomBytes(8).toString('hex');
@@ -920,10 +938,10 @@ export async function createDiscussion(title: string): Promise<DiscussionSession
             VALUES (?, ?, 'active', 0, ?, ?)`,
       params: [id, title, now, now],
     },
-    ...agents.map((agent, index) => ({
-      sql: `INSERT INTO discussion_members (session_id, agent_id, muted, sort_order)
-            VALUES (?, ?, 0, ?)`,
-      params: [id, agent.id, index],
+    ...agents.map((agent) => ({
+      sql: `INSERT INTO discussion_members (session_id, agent_id)
+            VALUES (?, ?)`,
+      params: [id, agent.id],
     })),
   ];
 
@@ -951,58 +969,23 @@ export async function listMembers(sessionId: string): Promise<DiscussionMember[]
   ensureDiscussionTables();
   const rows = getDb()
     .prepare(
-      `SELECT a.*, m.muted, m.sort_order
+      `SELECT a.*
          FROM discussion_members m
          JOIN agent_setting a ON a.id = m.agent_id
         WHERE m.session_id = ?
-        ORDER BY m.sort_order ASC, a.created_at ASC`,
+        ORDER BY a.created_at ASC, a.id ASC`,
     )
     .all(sessionId) as Record<string, unknown>[];
 
-  return rows.map((row) => ({
-    agent: toAgent(row),
-    muted: Number(row.muted) === 1,
-    sortOrder: Number(row.sort_order ?? 0),
-  }));
-}
-
-export async function setMemberMuted(
-  sessionId: string,
-  agentId: string,
-  muted: boolean,
-): Promise<void> {
-  ensureDiscussionTables();
-  const statements: { sql: string; params: (string | number | null)[] }[] = [
-    {
-      sql: 'UPDATE discussion_members SET muted = ? WHERE session_id = ? AND agent_id = ?',
-      params: [muted ? 1 : 0, sessionId, agentId],
-    },
-  ];
-
-  if (muted) {
-    statements.push({
-      sql: `UPDATE discussion_mentions
-              SET status = 'canceled'
-            WHERE session_id = ? AND to_agent_id = ? AND status = 'pending'`,
-      params: [sessionId, agentId],
-    });
-  }
-
-  await writeSqlBatch({ transaction: true, statements });
+  return rows.map((row) => ({ agent: toAgent(row) }));
 }
 
 export async function addMember(sessionId: string, agentId: string): Promise<void> {
   ensureDiscussionTables();
-  const next = getDb()
-    .prepare(
-      'SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM discussion_members WHERE session_id = ?',
-    )
-    .get(sessionId) as { n: number };
-
   await writeSql(
-    `INSERT OR IGNORE INTO discussion_members (session_id, agent_id, muted, sort_order)
-     VALUES (?, ?, 0, ?)`,
-    [sessionId, agentId, Number(next.n)],
+    `INSERT OR IGNORE INTO discussion_members (session_id, agent_id)
+     VALUES (?, ?)`,
+    [sessionId, agentId],
   );
 }
 

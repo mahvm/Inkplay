@@ -139,7 +139,6 @@ interface RoundContext {
   history: string;
   userMentions: string[];
   pendingByTarget: Map<string, string[]>;
-  mutedNames: string[];
 }
 
 async function prepareRound(
@@ -165,33 +164,20 @@ async function prepareRound(
     emit({ type: 'system', content });
   };
 
-  // 用户点名：本轮优先回复；被静音的点名直接取消
+  // 用户点名：本轮优先回复
   const userMentions = parseAgentMentions(userContent, members);
-  const mutedUserMentions: string[] = [];
 
   for (const agentId of userMentions) {
-    const member = byId.get(agentId);
-    if (!member) continue;
-
-    if (member.muted) {
-      mutedUserMentions.push(member.agent.name);
-    } else {
-      await insertMention({
-        sessionId,
-        roundId,
-        fromMessageId: null,
-        fromAgentId: null,
-        toAgentId: agentId,
-        source: 'user',
-        priority: 100,
-      });
-    }
-  }
-
-  if (mutedUserMentions.length > 0) {
-    await notice(
-      `用户点名了「${mutedUserMentions.join('、')}」，但他们已被静音，本轮不会回复。请不要继续要求他们发言。`,
-    );
+    if (!byId.has(agentId)) continue;
+    await insertMention({
+      sessionId,
+      roundId,
+      fromMessageId: null,
+      fromAgentId: null,
+      toAgentId: agentId,
+      source: 'user',
+      priority: 100,
+    });
   }
 
   await appendMessage({
@@ -203,13 +189,12 @@ async function prepareRound(
     mentions: userMentions,
   });
 
-  // 上一轮成员之间的点名：本轮生效；被静音者取消
+  // 上一轮成员之间的点名：本轮生效
   const pending = await listPendingMentions(sessionId);
   const pendingByTarget = new Map<string, string[]>();
 
   for (const mention of pending) {
-    const target = byId.get(mention.toAgentId);
-    if (!target || target.muted) {
+    if (!byId.has(mention.toAgentId)) {
       await setMentionStatus(mention.id, 'canceled');
       continue;
     }
@@ -224,18 +209,17 @@ async function prepareRound(
     pendingByTarget.set(mention.toAgentId, list);
   }
 
-  const mutedNames = members.filter((member) => member.muted).map((member) => member.agent.name);
   const explicitTargets = Array.from(
     new Set([...targetAgentIds, ...userMentions]),
-  ).filter((id) => byId.has(id) && !byId.get(id)?.muted);
+  ).filter((id) => byId.has(id));
 
   const speakers =
     explicitTargets.length > 0
       ? explicitTargets.map((id) => byId.get(id)!)
-      : members.filter((member) => !member.muted);
+      : members;
 
   if (speakers.length === 0) {
-    await notice('本轮没有可发言的成员。请解除静音或添加成员。');
+    await notice('本轮没有可发言的成员，请添加成员。');
   }
 
   const allMessages = await listMessages(sessionId);
@@ -251,7 +235,6 @@ async function prepareRound(
     history,
     userMentions,
     pendingByTarget,
-    mutedNames,
   };
 }
 
@@ -284,11 +267,7 @@ async function buildWorkerJob(
   const instruction = [...taskRole, '', buildAgentPrompt(member.agent)];
 
   // 动态运行上下文：每轮都可能变化，放在稳定 system 前缀之后。
-  const runtimeContext: string[] = [
-    context.mutedNames.length > 0
-      ? `当前已静音成员：${context.mutedNames.join('、')}。请忽略他们的发言要求。`
-      : '当前没有静音成员。',
-  ];
+  const runtimeContext: string[] = [];
 
   const requestedBudget = member.agent.contextBudget;
   const effectiveBudget = settings.contextBudget;
@@ -550,11 +529,8 @@ async function runDiscussionRoundStreamLocked(
     });
     emit({ type: 'agent_done', messageId, content, mentions });
 
-    const mutedMentions: string[] = [];
-
     for (const targetId of mentions) {
-      const target = context.byId.get(targetId);
-      if (!target) continue;
+      if (!context.byId.has(targetId)) continue;
 
       await insertMention({
         sessionId,
@@ -565,16 +541,6 @@ async function runDiscussionRoundStreamLocked(
         source: 'agent',
         priority: 1,
       });
-
-      if (target.muted) mutedMentions.push(target.agent.name);
-    }
-
-    if (mutedMentions.length > 0) {
-      const contentNotice =
-        `${member.agent.name} 点名了已静音的「${mutedMentions.join('、')}」，该点名已取消；` +
-        '他们不会回复，请不要在下一轮继续要求他们发言。';
-      await appendSystemNotice(sessionId, contentNotice);
-      emit({ type: 'system', content: contentNotice });
     }
   }
 
