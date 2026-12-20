@@ -2005,3 +2005,7 @@ duration_ms
 ## 475 — 2026-12-20 15:14:39 CST
 
 嗯，discussion_mentions 和discussion_pinned_materials 这个表，不需要了，你觉得呢？
+
+## 476 — 2026-12-20 15:19:23 CST
+
+嗯，就这样删掉两张表，改造代码吧。

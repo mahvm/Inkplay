@@ -12,14 +12,12 @@ import {
   createRound,
   deleteMessage,
   getDiscussion,
-  insertMention,
   listAgentFileRefs,
   listMembers,
   listMessages,
-  listPendingMentions,
+  listPendingAgentMentions,
   parseAgentMentions,
   setMemberStatus,
-  setMentionStatus,
   type DiscussionMember,
   type DiscussionMessage,
   type DiscussionMessageActivity,
@@ -177,15 +175,6 @@ async function prepareRound(
       continue;
     }
 
-    await insertMention({
-      sessionId,
-      turnNo: roundNo,
-      fromMessageId: null,
-      fromAgentId: null,
-      toAgentId: agentId,
-      source: 'user',
-      priority: 100,
-    });
     await appendMemberStateEvent({
       sessionId,
       agentId,
@@ -209,22 +198,16 @@ async function prepareRound(
     content: userContent,
   });
 
-  // 上一轮成员之间的点名：本轮生效
-  const pending = await listPendingMentions(sessionId);
+  // 上一轮成员之间的点名：本轮生效（从成员状态事件推导）
+  const pending = await listPendingAgentMentions(sessionId, roundNo);
   const pendingByTarget = new Map<string, string[]>();
 
   for (const mention of pending) {
     const target = byId.get(mention.toAgentId);
-    if (!target || target.muted) {
-      await setMentionStatus(mention.id, 'canceled');
-      continue;
-    }
+    if (!target || target.muted) continue;
 
-    await setMentionStatus(mention.id, 'delivered');
     const sourceName =
-      mention.source === 'user'
-        ? '用户'
-        : members.find((member) => member.agent.id === mention.fromAgentId)?.agent.name ?? '某成员';
+      members.find((member) => member.agent.id === mention.fromAgentId)?.agent.name ?? '某成员';
     const list = pendingByTarget.get(mention.toAgentId) ?? [];
     list.push(sourceName);
     pendingByTarget.set(mention.toAgentId, list);
@@ -234,8 +217,7 @@ async function prepareRound(
       agentId: mention.toAgentId,
       turnNo: roundNo,
       eventType: 'mentioned_by',
-      fromUser: mention.source === 'user',
-      fromAgentIds: mention.source === 'agent' && mention.fromAgentId ? [mention.fromAgentId] : [],
+      fromAgentIds: [mention.fromAgentId],
     });
   }
 
@@ -609,20 +591,6 @@ async function runDiscussionRoundStreamLocked(
           fromAgentIds: [member.agent.id],
         });
       }
-    }
-
-    for (const targetId of mentions) {
-      if (!context.byId.has(targetId)) continue;
-
-      await insertMention({
-        sessionId,
-        turnNo: context.roundNo,
-        fromMessageId: anchorRowId,
-        fromAgentId: member.agent.id,
-        toAgentId: targetId,
-        source: 'agent',
-        priority: 1,
-      });
     }
   }
 

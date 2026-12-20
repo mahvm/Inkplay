@@ -179,18 +179,6 @@ export interface DiscussionToolCall {
   createdAt: string;
 }
 
-export interface DiscussionMention {
-  id: number;
-  sessionId: string;
-  turnNo: number | null;
-  fromAgentId: string | null;
-  toAgentId: string;
-  source: 'user' | 'agent';
-  priority: number;
-  status: 'pending' | 'delivered' | 'canceled';
-  createdAt: string;
-}
-
 let ensured = false;
 
 function migrateLegacyAiSettings(): void {
@@ -388,48 +376,14 @@ function migrateDiscussionRoundSchema(): void {
         LEFT JOIN _discussion_round_map mm ON mm.id = m.round_id
         LEFT JOIN _discussion_round_map rm ON rm.id = a.round_id;
 
-      CREATE TABLE discussion_mentions_new (
-        id              INTEGER PRIMARY KEY AUTOINCREMENT,
-        session_id      TEXT NOT NULL REFERENCES discussion_sessions(id) ON DELETE CASCADE,
-        turn_no         INTEGER,
-        from_message_id INTEGER REFERENCES discussion_messages(id) ON DELETE CASCADE,
-        from_agent_id   TEXT REFERENCES agent_setting(id) ON DELETE SET NULL,
-        to_agent_id     TEXT NOT NULL REFERENCES agent_setting(id) ON DELETE CASCADE,
-        source          TEXT NOT NULL CHECK (source IN ('user', 'agent')),
-        priority        INTEGER NOT NULL DEFAULT 1,
-        status          TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'canceled')),
-        created_at      TEXT NOT NULL,
-        FOREIGN KEY (session_id, turn_no)
-          REFERENCES discussion_rounds(session_id, turn_no) ON DELETE CASCADE
-      );
-
-      INSERT INTO discussion_mentions_new
-        (id, session_id, turn_no, from_message_id, from_agent_id,
-         to_agent_id, source, priority, status, created_at)
-      SELECT a.id,
-             a.session_id,
-             COALESCE(rm.turn_no, fmr.turn_no),
-             a.from_message_id,
-             a.from_agent_id,
-             a.to_agent_id,
-             a.source,
-             a.priority,
-             a.status,
-             a.created_at
-        FROM discussion_mentions a
-        LEFT JOIN _discussion_round_map rm ON rm.id = a.round_id
-        LEFT JOIN discussion_messages fm ON fm.id = a.from_message_id
-        LEFT JOIN _discussion_round_map fmr ON fmr.id = fm.round_id;
-
       DROP TABLE discussion_message_activities;
-      DROP TABLE discussion_mentions;
+      DROP TABLE IF EXISTS discussion_mentions;
       DROP TABLE discussion_messages;
       DROP TABLE discussion_rounds;
 
       ALTER TABLE discussion_rounds_new RENAME TO discussion_rounds;
       ALTER TABLE discussion_messages_new RENAME TO discussion_messages;
       ALTER TABLE discussion_message_activities_new RENAME TO discussion_message_activities;
-      ALTER TABLE discussion_mentions_new RENAME TO discussion_mentions;
 
       DROP TABLE _discussion_round_map;
 
@@ -440,8 +394,6 @@ function migrateDiscussionRoundSchema(): void {
        WHERE role = 'agent' AND turn_no IS NOT NULL AND agent_id IS NOT NULL;
       CREATE INDEX idx_discussion_message_activities_message
         ON discussion_message_activities (message_id, seq);
-      CREATE INDEX idx_discussion_mentions_pending
-        ON discussion_mentions (session_id, status, id);
     `);
 
     const violations = db.prepare('PRAGMA foreign_key_check').all();
@@ -529,12 +481,6 @@ function migrateMessageRowsSchema(): void {
     : [];
   const oldMessages = hasOldMessages
     ? (db.prepare('SELECT * FROM discussion_messages ORDER BY id ASC').all() as Record<
-        string,
-        unknown
-      >[])
-    : [];
-  const oldMentions = tableExists('discussion_mentions')
-    ? (db.prepare('SELECT * FROM discussion_mentions ORDER BY id ASC').all() as Record<
         string,
         unknown
       >[])
@@ -637,19 +583,6 @@ function migrateMessageRowsSchema(): void {
         content     TEXT NOT NULL DEFAULT '',
         created_at  TEXT NOT NULL
       );
-
-      CREATE TABLE discussion_mentions (
-        id              INTEGER PRIMARY KEY AUTOINCREMENT,
-        session_id      TEXT NOT NULL REFERENCES discussion_sessions(id) ON DELETE CASCADE,
-        turn_no         INTEGER,
-        from_message_id INTEGER REFERENCES discussion_rounds(id) ON DELETE SET NULL,
-        from_agent_id   TEXT REFERENCES agent_setting(id) ON DELETE SET NULL,
-        to_agent_id     TEXT NOT NULL REFERENCES agent_setting(id) ON DELETE CASCADE,
-        source          TEXT NOT NULL CHECK (source IN ('user', 'agent')),
-        priority        INTEGER NOT NULL DEFAULT 1,
-        status          TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'canceled')),
-        created_at      TEXT NOT NULL
-      );
     `);
 
     const insertRound = db.prepare(
@@ -657,17 +590,12 @@ function migrateMessageRowsSchema(): void {
          (session_id, turn_no, role, agent_id, exchange_id, content, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
     );
-    const oldMessageToNewId = new Map<number, number>();
     const migratedAgentTurns = new Map<string, number>();
 
     for (const entry of entries) {
       if (entry.role === 'agent' && entry.agentId) {
         const agentTurnKey = `${entry.sessionId}:${entry.turnNo}:${entry.agentId}`;
-        const existingLastId = migratedAgentTurns.get(agentTurnKey);
-        if (existingLastId !== undefined) {
-          if (entry.oldId !== null) oldMessageToNewId.set(entry.oldId, existingLastId);
-          continue;
-        }
+        if (migratedAgentTurns.has(agentTurnKey)) continue;
         const exchanges = exchangesFor(entry.agentId, entry.sessionId, entry.turnNo);
         if (exchanges.length > 0) {
           let lastId = 0;
@@ -684,11 +612,10 @@ function migrateMessageRowsSchema(): void {
             lastId = Number(info.lastInsertRowid);
           }
           migratedAgentTurns.set(agentTurnKey, lastId);
-          if (entry.oldId !== null) oldMessageToNewId.set(entry.oldId, lastId);
           continue;
         }
       }
-      const info = insertRound.run(
+      insertRound.run(
         entry.sessionId,
         entry.turnNo,
         entry.role === 'agent' || entry.role === 'user' ? entry.role : 'system',
@@ -697,41 +624,6 @@ function migrateMessageRowsSchema(): void {
         entry.content,
         entry.createdAt,
       );
-      if (entry.oldId !== null) oldMessageToNewId.set(entry.oldId, Number(info.lastInsertRowid));
-    }
-
-    const insertMention = db.prepare(
-      `INSERT INTO discussion_mentions
-         (session_id, turn_no, from_message_id, from_agent_id, to_agent_id,
-          source, priority, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    for (const mention of oldMentions) {
-      const oldFromMessageId =
-        mention.from_message_id === null || mention.from_message_id === undefined
-          ? null
-          : Number(mention.from_message_id);
-      const newFromMessageId =
-        oldFromMessageId === null ? null : oldMessageToNewId.get(oldFromMessageId) ?? null;
-      try {
-        insertMention.run(
-          String(mention.session_id ?? ''),
-          mention.turn_no === null || mention.turn_no === undefined
-            ? null
-            : Number(mention.turn_no),
-          newFromMessageId,
-          mention.from_agent_id === null || mention.from_agent_id === undefined
-            ? null
-            : String(mention.from_agent_id),
-          String(mention.to_agent_id ?? ''),
-          String(mention.source ?? 'user'),
-          Number(mention.priority ?? 1),
-          String(mention.status ?? 'pending'),
-          String(mention.created_at ?? nowIso()),
-        );
-      } catch {
-        // 旧数据可能引用了已删除的成员，迁移时跳过无法满足外键的点名记录。
-      }
     }
 
     db.exec(`
@@ -742,8 +634,6 @@ function migrateMessageRowsSchema(): void {
         ON discussion_rounds (session_id, id);
       CREATE INDEX IF NOT EXISTS idx_discussion_rounds_session_turn
         ON discussion_rounds (session_id, turn_no, id);
-      CREATE INDEX IF NOT EXISTS idx_discussion_mentions_pending
-        ON discussion_mentions (session_id, status, id);
     `);
     db.exec('COMMIT');
   } catch (error) {
@@ -886,19 +776,6 @@ export function ensureDiscussionTables(): void {
       created_at  TEXT NOT NULL
     );
 
-    CREATE TABLE IF NOT EXISTS discussion_mentions (
-      id              INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id      TEXT NOT NULL REFERENCES discussion_sessions(id) ON DELETE CASCADE,
-      turn_no         INTEGER,
-      from_message_id INTEGER REFERENCES discussion_rounds(id) ON DELETE SET NULL,
-      from_agent_id   TEXT REFERENCES agent_setting(id) ON DELETE SET NULL,
-      to_agent_id     TEXT NOT NULL REFERENCES agent_setting(id) ON DELETE CASCADE,
-      source          TEXT NOT NULL CHECK (source IN ('user', 'agent')),
-      priority        INTEGER NOT NULL DEFAULT 1,
-      status          TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'canceled')),
-      created_at      TEXT NOT NULL
-    );
-
     CREATE TABLE IF NOT EXISTS discussion_agent_files (
       id         TEXT PRIMARY KEY CHECK (length(id) = 16),
       agent_id   TEXT NOT NULL REFERENCES agent_setting(id) ON DELETE CASCADE,
@@ -985,6 +862,8 @@ export function ensureDiscussionTables(): void {
   migrateMessageRowsSchema();
 
   getDb().exec(`
+    DROP TABLE IF EXISTS discussion_mentions;
+    DROP TABLE IF EXISTS discussion_pinned_materials;
     CREATE UNIQUE INDEX IF NOT EXISTS idx_discussion_rounds_agent_exchange
       ON discussion_rounds (agent_id, exchange_id)
      WHERE role = 'agent' AND agent_id IS NOT NULL AND exchange_id IS NOT NULL;
@@ -992,8 +871,6 @@ export function ensureDiscussionTables(): void {
       ON discussion_rounds (session_id, id);
     CREATE INDEX IF NOT EXISTS idx_discussion_rounds_session_turn
       ON discussion_rounds (session_id, turn_no, id);
-    CREATE INDEX IF NOT EXISTS idx_discussion_mentions_pending
-      ON discussion_mentions (session_id, status, id);
   `);
 
   ensured = true;
@@ -1275,21 +1152,6 @@ function deriveMessageStatus(
   if (status === 'error') return 'error';
   if (status === 'running') return 'streaming';
   return 'done';
-}
-
-function toMention(r: Record<string, unknown>): DiscussionMention {
-  return {
-    id: Number(r.id),
-    sessionId: String(r.session_id),
-    turnNo: r.turn_no === null || r.turn_no === undefined ? null : Number(r.turn_no),
-    fromAgentId:
-      r.from_agent_id === null || r.from_agent_id === undefined ? null : String(r.from_agent_id),
-    toAgentId: String(r.to_agent_id),
-    source: String(r.source) as 'user' | 'agent',
-    priority: Number(r.priority ?? 1),
-    status: String(r.status) as 'pending' | 'delivered' | 'canceled',
-    createdAt: String(r.created_at),
-  };
 }
 
 /**
@@ -1687,15 +1549,6 @@ export async function setMemberMuted(
     },
   ];
 
-  if (muted) {
-    statements.push({
-      sql: `UPDATE discussion_mentions
-              SET status = 'canceled'
-            WHERE session_id = ? AND to_agent_id = ? AND status = 'pending'`,
-      params: [sessionId, agentId],
-    });
-  }
-
   await writeSqlBatch({ transaction: true, statements });
 }
 
@@ -1731,42 +1584,9 @@ export async function removeMember(sessionId: string, agentId: string): Promise<
 
 export async function listMessages(sessionId: string): Promise<DiscussionMessage[]> {
   ensureDiscussionTables();
-  const db = getDb();
   const { groups, statusByTurnAgent } = loadMessageGroups(sessionId);
   const exchangesByAgent = loadExchangesForGroups(sessionId, groups);
-
-  const userMentions = new Map<number, string[]>();
-  const agentMentions = new Map<string, string[]>();
-  const mentionRows = db
-    .prepare(
-      `SELECT turn_no, from_agent_id, to_agent_id, source
-         FROM discussion_mentions
-        WHERE session_id = ?
-        ORDER BY id ASC`,
-    )
-    .all(sessionId) as Record<string, unknown>[];
-  for (const row of mentionRows) {
-    const turnNo = row.turn_no === null || row.turn_no === undefined ? null : Number(row.turn_no);
-    if (turnNo === null) continue;
-    const toAgentId = String(row.to_agent_id ?? '');
-    if (!toAgentId) continue;
-    const source = String(row.source ?? 'user');
-    if (source === 'user') {
-      const list = userMentions.get(turnNo) ?? [];
-      if (!list.includes(toAgentId)) list.push(toAgentId);
-      userMentions.set(turnNo, list);
-      continue;
-    }
-    const fromAgentId =
-      row.from_agent_id === null || row.from_agent_id === undefined
-        ? null
-        : String(row.from_agent_id);
-    if (!fromAgentId) continue;
-    const key = `${turnNo}:${fromAgentId}`;
-    const list = agentMentions.get(key) ?? [];
-    if (!list.includes(toAgentId)) list.push(toAgentId);
-    agentMentions.set(key, list);
-  }
+  const members = await listMembers(sessionId);
 
   const messages: DiscussionMessage[] = [];
   for (const group of groups) {
@@ -1796,10 +1616,9 @@ export async function listMessages(sessionId: string): Promise<DiscussionMessage
         role: 'agent',
         content,
         reasoning,
-        mentions:
-          group.turnNo === null
-            ? []
-            : agentMentions.get(`${group.turnNo}:${group.agentId}`) ?? [],
+        mentions: group.turnNo === null
+          ? []
+          : parseAgentMentions(content, members).filter((id) => id !== group.agentId),
         status: deriveMessageStatus(
           group.turnNo === null
             ? undefined
@@ -1820,7 +1639,7 @@ export async function listMessages(sessionId: string): Promise<DiscussionMessage
       reasoning: null,
       mentions:
         group.role === 'user' && group.turnNo !== null
-          ? userMentions.get(group.turnNo) ?? []
+          ? parseAgentMentions(group.content, members)
           : [],
       status: 'done',
       createdAt: group.createdAt,
@@ -2137,44 +1956,38 @@ export async function appendSystemNotice(sessionId: string, content: string): Pr
   await appendMessage({ sessionId, turnNo: null, agentId: null, role: 'system', content });
 }
 
-export async function listPendingMentions(sessionId: string): Promise<DiscussionMention[]> {
+/**
+ * 上一轮智能体之间的 @点名：直接从成员状态事件推导，下一轮生效。
+ */
+export async function listPendingAgentMentions(
+  sessionId: string,
+  nextTurnNo: number,
+): Promise<{ fromAgentId: string; toAgentId: string }[]> {
   ensureDiscussionTables();
+  const previousTurn = nextTurnNo - 1;
+  if (previousTurn <= 0) return [];
   const rows = getDb()
     .prepare(
-      `SELECT * FROM discussion_mentions
-        WHERE session_id = ? AND status = 'pending'
-        ORDER BY priority DESC, id ASC`,
+      `SELECT agent_id, to_agent_ids_json
+         FROM discussion_member_state_events
+        WHERE session_id = ? AND turn_no = ? AND event_type = 'mentions'
+        ORDER BY id ASC`,
     )
-    .all(sessionId) as Record<string, unknown>[];
-  return rows.map(toMention);
-}
-
-export async function insertMention(input: {
-  sessionId: string;
-  turnNo: number;
-  fromMessageId: number | null;
-  fromAgentId: string | null;
-  toAgentId: string;
-  source: 'user' | 'agent';
-  priority: number;
-}): Promise<void> {
-  ensureDiscussionTables();
-  await writeSql(
-    `INSERT INTO discussion_mentions
-       (session_id, turn_no, from_message_id, from_agent_id, to_agent_id,
-        source, priority, status, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
-    [
-      input.sessionId,
-      input.turnNo,
-      input.fromMessageId,
-      input.fromAgentId,
-      input.toAgentId,
-      input.source,
-      input.priority,
-      nowIso(),
-    ],
-  );
+    .all(sessionId, previousTurn) as Record<string, unknown>[];
+  const seen = new Set<string>();
+  const pending: { fromAgentId: string; toAgentId: string }[] = [];
+  for (const row of rows) {
+    const fromAgentId = String(row.agent_id ?? '');
+    if (!fromAgentId) continue;
+    for (const target of parseJsonArray(row.to_agent_ids_json).map(String)) {
+      if (!target || target === fromAgentId) continue;
+      const key = `${fromAgentId}:${target}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      pending.push({ fromAgentId, toAgentId: target });
+    }
+  }
+  return pending;
 }
 
 export async function addAgentPrivateFile(input: {
@@ -2278,14 +2091,6 @@ export async function deleteAgentPinnedMaterial(
 
   const next = agent.pinnedMaterials.filter((item) => item.id !== materialId);
   await updateAgent(agentId, { ...agent, pinnedMaterials: next });
-}
-
-export async function setMentionStatus(id: number, status: 'delivered' | 'canceled'): Promise<void> {
-  ensureDiscussionTables();
-  await writeSql(
-    'UPDATE discussion_mentions SET status = ? WHERE id = ?',
-    [status, id],
-  );
 }
 
 async function migrateLegacyAgentFiles(agentId: string): Promise<void> {
