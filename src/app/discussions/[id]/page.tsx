@@ -55,7 +55,7 @@ export default async function DiscussionPage({ params }: Props) {
             {session.title}
           </span>
           <span className="shrink-0 text-xs text-zinc-400 dark:text-zinc-500">
-            第 {session.currentRound} 轮
+            第 {session.turnNo} 轮
           </span>
         </div>
         <Link

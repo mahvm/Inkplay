@@ -155,7 +155,7 @@ async function prepareRound(
   if (members.length === 0) throw new Error('讨论还没有成员');
 
   const byId = new Map(members.map((member) => [member.agent.id, member]));
-  const roundNo = session.currentRound + 1;
+  const roundNo = session.turnNo + 1;
   const roundId = await createRound({ sessionId, roundNo, userContent });
 
   emit({ type: 'round', roundNo });
@@ -378,9 +378,9 @@ export async function stopDiscussionAgent(
   agentId: string,
 ): Promise<boolean> {
   const session = await getDiscussion(sessionId);
-  if (!session || session.currentRound <= 0) return false;
+  if (!session || session.turnNo <= 0) return false;
 
-  const roundId = await findRoundId(sessionId, session.currentRound);
+  const roundId = await findRoundId(sessionId, session.turnNo);
   if (!roundId) return false;
 
   const jobId = `${roundId}:${agentId}`;

@@ -57,10 +57,13 @@ export interface DiscussionAgent {
   updatedAt: string;
 }
 
+export type DiscussionSessionStatus = 'active' | 'paused' | 'closed';
+
 export interface DiscussionSession {
   id: string;
   title: string;
-  currentRound: number;
+  status: DiscussionSessionStatus;
+  turnNo: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -278,6 +281,24 @@ export function ensureDiscussionTables(): void {
     getDb().exec('ALTER TABLE discussion_agents RENAME TO agent_setting');
   }
 
+  if (tableExists('discussion_sessions')) {
+    const sessionColumns = getDb()
+      .prepare('PRAGMA table_info(discussion_sessions)')
+      .all() as { name: string }[];
+    const hasCurrentRound = sessionColumns.some((column) => column.name === 'current_round');
+    const hasTurnNo = sessionColumns.some((column) => column.name === 'turn_no');
+    const hasStatus = sessionColumns.some((column) => column.name === 'status');
+
+    if (hasCurrentRound && !hasTurnNo) {
+      getDb().exec('ALTER TABLE discussion_sessions RENAME COLUMN current_round TO turn_no');
+    }
+    if (!hasStatus) {
+      getDb().exec(
+        "ALTER TABLE discussion_sessions ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
+      );
+    }
+  }
+
   getDb().exec(`
     CREATE TABLE IF NOT EXISTS agent_setting (
       id                TEXT PRIMARY KEY CHECK (length(id) = 16),
@@ -305,11 +326,13 @@ export function ensureDiscussionTables(): void {
     );
 
     CREATE TABLE IF NOT EXISTS discussion_sessions (
-      id            TEXT PRIMARY KEY CHECK (length(id) = 16),
-      title         TEXT NOT NULL,
-      current_round INTEGER NOT NULL DEFAULT 0,
-      created_at    TEXT NOT NULL,
-      updated_at    TEXT NOT NULL
+      id         TEXT PRIMARY KEY CHECK (length(id) = 16),
+      title      TEXT NOT NULL DEFAULT '',
+      status     TEXT NOT NULL DEFAULT 'active'
+                 CHECK (status IN ('active', 'paused', 'closed')),
+      turn_no    INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS discussion_members (
@@ -624,10 +647,12 @@ function toAgent(r: Record<string, unknown>): DiscussionAgent {
 }
 
 function toSession(r: Record<string, unknown>): DiscussionSession {
+  const status = String(r.status ?? 'active');
   return {
     id: String(r.id),
-    title: String(r.title),
-    currentRound: Number(r.current_round ?? 0),
+    title: String(r.title ?? ''),
+    status: status === 'paused' || status === 'closed' ? status : 'active',
+    turnNo: Number(r.turn_no ?? r.current_round ?? 0),
     createdAt: String(r.created_at),
     updatedAt: String(r.updated_at),
   };
@@ -890,8 +915,9 @@ export async function createDiscussion(title: string): Promise<DiscussionSession
 
   const statements: { sql: string; params: (string | number | null)[] }[] = [
     {
-      sql: `INSERT INTO discussion_sessions (id, title, current_round, created_at, updated_at)
-            VALUES (?, ?, 0, ?, ?)`,
+      sql: `INSERT INTO discussion_sessions
+              (id, title, status, turn_no, created_at, updated_at)
+            VALUES (?, ?, 'active', 0, ?, ?)`,
       params: [id, title, now, now],
     },
     ...agents.map((agent, index) => ({
@@ -1239,7 +1265,7 @@ export async function createRound(input: {
         params: [id, input.sessionId, input.roundNo, input.userContent, now],
       },
       {
-        sql: 'UPDATE discussion_sessions SET current_round = ?, updated_at = ? WHERE id = ?',
+        sql: 'UPDATE discussion_sessions SET turn_no = ?, updated_at = ? WHERE id = ?',
         params: [input.roundNo, now, input.sessionId],
       },
     ],

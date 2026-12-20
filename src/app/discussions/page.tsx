@@ -84,7 +84,7 @@ export default async function DiscussionsPage() {
                 {session.title}
               </div>
               <div className="mt-1 text-xs text-zinc-400 dark:text-zinc-500">
-                第 {session.currentRound} 轮 · {new Date(session.updatedAt).toLocaleString('zh-CN')}
+                第 {session.turnNo} 轮 · {new Date(session.updatedAt).toLocaleString('zh-CN')}
               </div>
             </Link>
             <form action={removeDiscussionAction}>
