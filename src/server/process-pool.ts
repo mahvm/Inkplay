@@ -725,7 +725,9 @@ class DiscussionProcessPool {
         }
 
         if (result.awaitingTool) {
-          continue;
+          sliceCursor = (active.findIndex((item) => item.job.id === job.id) + 1) % active.length;
+          progressed = true;
+          break;
         }
 
         if (result.chunks.length === 0 && result.status === 'running') {

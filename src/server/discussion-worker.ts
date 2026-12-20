@@ -683,6 +683,7 @@ function endLease(
   slot.leaseEnded = true;
   slot.leased = false;
 
+  const yielding = status === 'yielded';
   send({
     type: 'leased_end',
     jobId: slot.jobId!,
@@ -691,9 +692,9 @@ function endLease(
     text: slot.resultText,
     error: slot.error,
     warning: slot.warning,
-    toolEvents: drainToolEvents(slot),
-    lifecycleEvents: drainLifecycleEvents(slot),
-    exchangeEvents: drainExchangeEvents(slot),
+    toolEvents: yielding ? [] : drainToolEvents(slot),
+    lifecycleEvents: yielding ? [] : drainLifecycleEvents(slot),
+    exchangeEvents: yielding ? [] : drainExchangeEvents(slot),
     awaitingTool: slot.awaitingTool,
   });
 
@@ -1329,8 +1330,6 @@ function pushToolEventAndTurn(
 
 function emitToolProgress(input: {
   slot: SlotState;
-  jobId: string;
-  generation: string;
   phase: ToolEventPhase;
   name: string;
   toolCallId: string;
@@ -1357,22 +1356,6 @@ function emitToolProgress(input: {
     source: input.source,
   };
   input.slot.toolEvents.push(event);
-
-  send({
-    type: 'poll_result',
-    jobId: input.jobId,
-    generation: input.generation,
-    cursor: 0,
-    chunks: input.slot.buffer.slice(0),
-    status: 'running',
-    text: '',
-    error: null,
-    warning: null,
-    toolEvents: drainToolEvents(input.slot),
-    lifecycleEvents: drainLifecycleEvents(input.slot),
-    exchangeEvents: drainExchangeEvents(input.slot),
-    awaitingTool: true,
-  });
 }
 
 function buildAgentGraph(deps: AgentGraphDeps) {
@@ -1998,8 +1981,6 @@ function buildAgentGraph(deps: AgentGraphDeps) {
     slot.awaitingTool = true;
     emitToolProgress({
       slot,
-      jobId: job.jobId,
-      generation: slot.generation,
       phase: 'start',
       name: toolName,
       toolCallId: call.id,
@@ -2023,8 +2004,6 @@ function buildAgentGraph(deps: AgentGraphDeps) {
           partialResult = partial;
           emitToolProgress({
             slot,
-            jobId: job.jobId,
-            generation: slot.generation,
             phase: 'update',
             name: toolName,
             toolCallId: call.id,
