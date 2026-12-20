@@ -116,6 +116,13 @@ export interface ToolEvent {
   source?: ToolSource;
 }
 
+export interface WorkerExchangeEvent {
+  exchangeId: number;
+  startedAt: string;
+  endedAt: string | null;
+  status: string;
+}
+
 function addEvidence(
   ctx: ToolExecutionContext,
   input: Omit<DiscussionEvidence, 'id' | 'toolCallId'>,
@@ -441,6 +448,7 @@ interface SlotState {
   warning: string | null;
   toolEvents: ToolEvent[];
   lifecycleEvents: WorkerLifecycleEvent[];
+  exchangeEvents: WorkerExchangeEvent[];
   awaitingTool: boolean;
 }
 
@@ -473,6 +481,7 @@ type WorkerOutgoing =
       warning: string | null;
       toolEvents: ToolEvent[];
       lifecycleEvents: WorkerLifecycleEvent[];
+      exchangeEvents: WorkerExchangeEvent[];
       awaitingTool: boolean;
     }
   | {
@@ -493,6 +502,7 @@ type WorkerOutgoing =
       warning: string | null;
       toolEvents: ToolEvent[];
       lifecycleEvents: WorkerLifecycleEvent[];
+      exchangeEvents: WorkerExchangeEvent[];
       awaitingTool: boolean;
     };
 
@@ -683,6 +693,7 @@ function endLease(
     warning: slot.warning,
     toolEvents: drainToolEvents(slot),
     lifecycleEvents: drainLifecycleEvents(slot),
+    exchangeEvents: drainExchangeEvents(slot),
     awaitingTool: slot.awaitingTool,
   });
 
@@ -1359,6 +1370,7 @@ function emitToolProgress(input: {
     warning: null,
     toolEvents: drainToolEvents(input.slot),
     lifecycleEvents: drainLifecycleEvents(input.slot),
+    exchangeEvents: drainExchangeEvents(input.slot),
     awaitingTool: true,
   });
 }
@@ -1536,6 +1548,10 @@ function buildAgentGraph(deps: AgentGraphDeps) {
     });
 
     const endedAt = nowIso();
+    const startedAtIso = new Date(input.startedAt).toISOString();
+    const status =
+      input.status ??
+      (input.result.truncated || input.result.incomplete ? 'incomplete' : 'ok');
     const record = appendAgentExchange({
       agentId: slot.agentId,
       processId: slot.processId,
@@ -1549,16 +1565,20 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       model: job.settings.model,
       baseUrl: job.settings.baseUrl,
       usage: input.result.usage ?? {},
-      status:
-        input.status ??
-        (input.result.truncated || input.result.incomplete ? 'incomplete' : 'ok'),
+      status,
       errorCode: input.errorCode ?? null,
       errorMsg: input.errorMsg ?? null,
-      startedAt: new Date(input.startedAt).toISOString(),
+      startedAt: startedAtIso,
       endedAt,
       durationMs: Date.now() - input.startedAt,
     });
     slot.exchangeId = record.id;
+    slot.exchangeEvents.push({
+      exchangeId: record.id,
+      startedAt: startedAtIso,
+      endedAt,
+      status,
+    });
   };
 
   const finalizationSystemMessage = (reason: string, state: AgentState): string =>
@@ -2611,6 +2631,12 @@ function drainToolEvents(slot: SlotState): ToolEvent[] {
   return events;
 }
 
+function drainExchangeEvents(slot: SlotState): WorkerExchangeEvent[] {
+  const events = slot.exchangeEvents;
+  slot.exchangeEvents = [];
+  return events;
+}
+
 function drainLifecycleEvents(slot: SlotState): WorkerLifecycleEvent[] {
   const events = slot.lifecycleEvents;
   slot.lifecycleEvents = [];
@@ -2637,6 +2663,7 @@ function handlePoll(jobId: string, cursor: number, expectedGeneration?: string):
       warning: null,
       toolEvents: [],
       lifecycleEvents: [],
+      exchangeEvents: [],
       awaitingTool: false,
     });
     return;
@@ -2657,6 +2684,7 @@ function handlePoll(jobId: string, cursor: number, expectedGeneration?: string):
     warning,
     toolEvents: drainToolEvents(slot),
     lifecycleEvents: drainLifecycleEvents(slot),
+    exchangeEvents: drainExchangeEvents(slot),
     awaitingTool: slot.awaitingTool,
   });
 }
@@ -2681,6 +2709,7 @@ function handleGrant(
       warning: null,
       toolEvents: [],
       lifecycleEvents: [],
+      exchangeEvents: [],
       awaitingTool: slot?.awaitingTool ?? false,
     });
     return;
@@ -2779,6 +2808,7 @@ process.on('message', (message: unknown) => {
       warning: null,
       toolEvents: [],
       lifecycleEvents: [],
+      exchangeEvents: [],
       awaitingTool: false,
     };
     slots.set(input.job.jobId, slot);

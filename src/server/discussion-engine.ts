@@ -2,15 +2,15 @@ import { agentDirectory, agentHistoryPath, agentManifestPath } from './agent-fil
 import { discussionProcessPool } from './process-pool.ts';
 import type { DiscussionWorkerJob } from './discussion-worker.ts';
 import {
+  appendAgentExchangeMessage,
+  appendAgentMessageHistory,
   appendMemberStateEvent,
   appendMessage,
-  appendMessageActivity,
   appendSystemNotice,
   agentSettings,
   buildAgentPrompt,
   createRound,
   deleteMessage,
-  findAgentMessage,
   getDiscussion,
   insertMention,
   listAgentFileRefs,
@@ -20,7 +20,6 @@ import {
   parseAgentMentions,
   setMemberStatus,
   setMentionStatus,
-  updateMessage,
   type DiscussionMember,
   type DiscussionMessage,
   type DiscussionMessageActivity,
@@ -208,7 +207,6 @@ async function prepareRound(
     agentId: null,
     role: 'user',
     content: userContent,
-    mentions: userMentions,
   });
 
   // 上一轮成员之间的点名：本轮生效
@@ -441,7 +439,7 @@ async function runDiscussionRoundStreamLocked(
   const context = await prepareRound(sessionId, userContent, targetAgentIds, emit);
   if (context.speakers.length === 0) return;
 
-  // 主进程只分配序号；消息占位延迟到 worker 真正输出时创建
+  // 每个 exchange 在 discussion_rounds 中一行；主进程流式事件使用本地虚拟消息 id 聚合展示
   const jobs: {
     id: string;
     ordinal: number;
@@ -450,12 +448,38 @@ async function runDiscussionRoundStreamLocked(
 
   const memberByJob = new Map<string, DiscussionMember>();
   const messageByJob = new Map<string, number>();
+  const exchangeRowIdsByJob = new Map<string, number[]>();
   const reasoningByJob = new Map<string, string>();
   const activitySeqByJob = new Map<string, number>();
   const pendingTextByJob = new Map<string, string>();
   const activityToolCallIdsByJob = new Map<string, Set<string>>();
   let localToolCallId = -1;
+  let localMessageId = -1_000_000;
+  let localActivityId = -2_000_000;
   const startingByJob = new Map<string, Promise<number | undefined>>();
+
+  function makeActivity(input: {
+    messageId: number;
+    seq: number;
+    kind: 'text' | 'tool';
+    text?: string;
+    agentId?: string | null;
+    toolCallId?: string | null;
+  }): DiscussionMessageActivity {
+    return {
+      id: localActivityId--,
+      sessionId,
+      turnNo: context.roundNo,
+      messageId: input.messageId,
+      seq: input.seq,
+      kind: input.kind,
+      text: input.text ?? '',
+      agentId: input.agentId ?? null,
+      toolCallId: input.toolCallId ?? null,
+      toolCallDbId: null,
+      createdAt: new Date().toISOString(),
+    };
+  }
 
   async function appendTextActivity(jobId: string, text: string): Promise<void> {
     const clean = text.trim();
@@ -464,16 +488,16 @@ async function runDiscussionRoundStreamLocked(
     if (messageId === undefined) return;
 
     const seq = (activitySeqByJob.get(jobId) ?? 0) + 1;
-    const activity = await appendMessageActivity({
-      sessionId,
-      turnNo: context.roundNo,
-      messageId,
-      seq,
-      kind: 'text',
-      text: clean,
-    });
     activitySeqByJob.set(jobId, seq);
-    emit({ type: 'message_activity', activity });
+    emit({
+      type: 'message_activity',
+      activity: makeActivity({
+        messageId,
+        seq,
+        kind: 'text',
+        text: clean,
+      }),
+    });
   }
 
   async function flushPendingText(jobId: string): Promise<void> {
@@ -494,31 +518,15 @@ async function runDiscussionRoundStreamLocked(
       const member = memberByJob.get(jobId);
       if (!member) return undefined;
 
-      let messageId: number;
-      try {
-        messageId = await appendMessage({
-          sessionId,
-          turnNo: context.roundNo,
-          agentId: member.agent.id,
-          role: 'agent',
-          content: '',
-          status: 'streaming',
-        });
-      } catch {
-        // 数据库唯一索引兜底：如果已有占位，直接复用
-        const found = await findAgentMessage(sessionId, context.roundNo, member.agent.id);
-        if (found === undefined) throw new Error('无法创建消息占位');
-        messageId = found;
-      }
-
+      const messageId = localMessageId--;
       messageByJob.set(jobId, messageId);
-      await setMemberStatus(sessionId, member.agent.id, context.roundNo, 'running');
       emit({
         type: 'agent_start',
         messageId,
         agentId: member.agent.id,
         agentName: member.agent.name,
       });
+      await setMemberStatus(sessionId, member.agent.id, context.roundNo, 'running');
 
       return messageId;
     })();
@@ -548,10 +556,14 @@ async function runDiscussionRoundStreamLocked(
 
     const content = generated.trim();
     const existingMessageId = messageByJob.get(jobId);
+    const exchangeRows = exchangeRowIdsByJob.get(jobId) ?? [];
 
     if (!content || SKIP_PATTERN.test(content)) {
+      for (const rowId of exchangeRows) {
+        await deleteMessage(rowId);
+      }
+      exchangeRowIdsByJob.delete(jobId);
       if (existingMessageId !== undefined) {
-        await deleteMessage(existingMessageId);
         emit({ type: 'agent_skip', messageId: existingMessageId });
       }
       return;
@@ -566,10 +578,16 @@ async function runDiscussionRoundStreamLocked(
 
     await flushPendingText(jobId);
 
-    await updateMessage(messageId, {
+    const anchorRowId = exchangeRows.length > 0 ? exchangeRows[exchangeRows.length - 1] : null;
+    await appendAgentMessageHistory({
+      sessionId,
+      turnNo: context.roundNo,
+      agentId: member.agent.id,
+      messageId: anchorRowId ?? messageId,
       content,
-      mentions,
       status: 'done',
+      createdAt: new Date().toISOString(),
+      agentName: member.agent.name,
     });
     emit({ type: 'agent_done', messageId, content, mentions });
     await setMemberStatus(sessionId, member.agent.id, context.roundNo, 'done');
@@ -599,7 +617,7 @@ async function runDiscussionRoundStreamLocked(
       await insertMention({
         sessionId,
         turnNo: context.roundNo,
-        fromMessageId: messageId,
+        fromMessageId: anchorRowId,
         fromAgentId: member.agent.id,
         toAgentId: targetId,
         source: 'agent',
@@ -611,6 +629,7 @@ async function runDiscussionRoundStreamLocked(
   async function finalizeError(jobId: string, errorText: string): Promise<void> {
     const member = memberByJob.get(jobId);
     const messageId = messageByJob.get(jobId);
+    const exchangeRows = exchangeRowIdsByJob.get(jobId) ?? [];
     const aborted = signal?.aborted || errorText === '已停止' || errorText === '已中止';
     const anomaly = errorText.includes('检测到思考异常');
 
@@ -625,10 +644,6 @@ async function runDiscussionRoundStreamLocked(
 
     if (messageId !== undefined) {
       const content = aborted ? '已停止' : anomaly ? errorText : `调用失败：${errorText}`;
-      await updateMessage(messageId, {
-        content,
-        status: aborted ? 'stopped' : 'error',
-      });
       emit({
         type: 'agent_error',
         messageId,
@@ -636,10 +651,13 @@ async function runDiscussionRoundStreamLocked(
         status: aborted ? 'stopped' : 'error',
       });
 
-      if (aborted && member) {
-        const notice =
-          `成员「${member.agent.name}」上一轮已停止；已执行的工具可能部分生效，` +
-          '后续讨论不要假设它已经完成全部动作。';
+      if (member) {
+        const notice = aborted
+          ? `成员「${member.agent.name}」上一轮已停止；已执行的工具可能部分生效，` +
+            '后续讨论不要假设它已经完成全部动作。'
+          : anomaly
+            ? `成员「${member.agent.name}」${errorText}。`
+            : `成员「${member.agent.name}」本轮调用失败：${errorText}`;
         await appendSystemNotice(sessionId, notice);
         emit({ type: 'system', content: notice });
       }
@@ -688,6 +706,23 @@ async function runDiscussionRoundStreamLocked(
 
         await appendSystemNotice(sessionId, content);
         emit({ type: 'system', content });
+      },
+      onExchangeEvents: async (jobId, events) => {
+        const member = memberByJob.get(jobId);
+        if (!member) return;
+        await ensureStarted(jobId);
+        const rows = exchangeRowIdsByJob.get(jobId) ?? [];
+        exchangeRowIdsByJob.set(jobId, rows);
+        for (const event of events) {
+          const rowId = await appendAgentExchangeMessage({
+            sessionId,
+            turnNo: context.roundNo,
+            agentId: member.agent.id,
+            exchangeId: event.exchangeId,
+            createdAt: event.startedAt,
+          });
+          rows.push(rowId);
+        }
       },
       onLifecycleEvents: async (jobId, events) => {
         for (const event of events) {
@@ -807,17 +842,17 @@ async function runDiscussionRoundStreamLocked(
             const messageId = messageByJob.get(jobId);
             if (messageId !== undefined) {
               const seq = (activitySeqByJob.get(jobId) ?? 0) + 1;
-              const activity = await appendMessageActivity({
-                sessionId,
-                turnNo: context.roundNo,
-                messageId,
-                seq,
-                kind: 'tool',
-                agentId: record.agentId,
-                toolCallId,
-              });
               activitySeqByJob.set(jobId, seq);
-              emit({ type: 'message_activity', activity });
+              emit({
+                type: 'message_activity',
+                activity: makeActivity({
+                  messageId,
+                  seq,
+                  kind: 'tool',
+                  agentId: record.agentId,
+                  toolCallId,
+                }),
+              });
             }
           }
 

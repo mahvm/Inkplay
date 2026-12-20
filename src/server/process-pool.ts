@@ -3,6 +3,7 @@ import path from 'node:path';
 import type {
   DiscussionWorkerJob,
   ToolEvent,
+  WorkerExchangeEvent,
   WorkerLifecycleEvent,
   WorkerOutputChunk,
 } from './discussion-worker.ts';
@@ -29,6 +30,7 @@ interface PollResult {
   warning: string | null;
   toolEvents: ToolEvent[];
   lifecycleEvents: WorkerLifecycleEvent[];
+  exchangeEvents: WorkerExchangeEvent[];
   awaitingTool: boolean;
 }
 
@@ -43,6 +45,7 @@ interface LeaseEnd {
   warning: string | null;
   toolEvents: ToolEvent[];
   lifecycleEvents: WorkerLifecycleEvent[];
+  exchangeEvents: WorkerExchangeEvent[];
   awaitingTool: boolean;
 }
 
@@ -96,6 +99,7 @@ export interface PoolHandlers {
   onWarning?: (jobId: string, warning: string) => void | Promise<void>;
   onToolEvents?: (jobId: string, events: ToolEvent[]) => void | Promise<void>;
   onLifecycleEvents?: (jobId: string, events: WorkerLifecycleEvent[]) => void | Promise<void>;
+  onExchangeEvents?: (jobId: string, events: WorkerExchangeEvent[]) => void | Promise<void>;
   onDone: (jobId: string, text: string) => void | Promise<void>;
   onError: (jobId: string, error: string) => void | Promise<void>;
 }
@@ -633,6 +637,12 @@ class DiscussionProcessPool {
           await safeHandler(() => handlers.onWarning?.(job.id, result.warning!));
         }
 
+        if (result.exchangeEvents.length > 0) {
+          await safeHandler(() =>
+            handlers.onExchangeEvents?.(job.id, result.exchangeEvents),
+          );
+        }
+
         let ended: LeaseEnd | null = null;
         const hasLease = result.chunks.length > 0 || result.status === 'done' || result.status === 'error';
         if (hasLease) {
@@ -676,6 +686,12 @@ class DiscussionProcessPool {
 
           if (ended.warning) {
             await safeHandler(() => handlers.onWarning?.(job.id, ended.warning!));
+          }
+
+          if (ended.exchangeEvents.length > 0) {
+            await safeHandler(() =>
+              handlers.onExchangeEvents?.(job.id, ended.exchangeEvents),
+            );
           }
 
           if (ended.toolEvents.length > 0) {

@@ -481,7 +481,7 @@ export function listPrivateToolCalls(input: {
         session_id: String(row.session_id ?? ''),
         agent_id: String(row.agent_id ?? ''),
         agent_name: String(row.agent_name ?? ''),
-        round_no: Number(details.roundNo ?? 0),
+        round_no: Number(row.turn_no ?? details.roundNo ?? 0),
       });
     }
   }

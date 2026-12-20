@@ -258,7 +258,12 @@ function migrateDiscussionRoundSchema(): void {
   const roundColumns = db
     .prepare('PRAGMA table_info(discussion_rounds)')
     .all() as { name: string }[];
-  if (roundColumns.length === 0 || !roundColumns.some((column) => column.name === 'id')) return;
+  if (
+    roundColumns.length === 0 ||
+    !roundColumns.some((column) => column.name === 'round_no')
+  ) {
+    return;
+  }
 
   db.exec('PRAGMA foreign_keys = OFF');
   try {
@@ -458,6 +463,10 @@ function migrateDiscussionRoundSchema(): void {
 
 function migratePrivateExchangeTurnNos(): void {
   const db = getDb();
+  const roundColumns = db
+    .prepare('PRAGMA table_info(discussion_rounds)')
+    .all() as { name: string }[];
+  if (!roundColumns.some((column) => column.name === 'user_content')) return;
   const rounds = db
     .prepare(
       `SELECT session_id, turn_no, created_at
@@ -495,6 +504,257 @@ function migratePrivateExchangeTurnNos(): void {
       if (!round || Number(exchange.turn_no) === Number(round.turn_no)) continue;
       update.run(Number(round.turn_no), Number(exchange.id));
     }
+  }
+}
+
+function migrateMessageRowsSchema(): void {
+  const db = getDb();
+  const tableExists = (name: string): boolean =>
+    Boolean(
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get(name),
+    );
+  const roundColumns = db
+    .prepare('PRAGMA table_info(discussion_rounds)')
+    .all() as { name: string }[];
+  const hasOldRounds = roundColumns.some((column) => column.name === 'user_content');
+  const hasOldMessages = tableExists('discussion_messages');
+  if (!hasOldRounds && !hasOldMessages) return;
+
+  const oldRounds = hasOldRounds
+    ? (db
+        .prepare('SELECT * FROM discussion_rounds ORDER BY created_at ASC, turn_no ASC')
+        .all() as Record<string, unknown>[])
+    : [];
+  const oldMessages = hasOldMessages
+    ? (db.prepare('SELECT * FROM discussion_messages ORDER BY id ASC').all() as Record<
+        string,
+        unknown
+      >[])
+    : [];
+  const oldMentions = tableExists('discussion_mentions')
+    ? (db.prepare('SELECT * FROM discussion_mentions ORDER BY id ASC').all() as Record<
+        string,
+        unknown
+      >[])
+    : [];
+
+  const exchangeCache = new Map<string, Record<string, unknown>[]>();
+  const exchangesFor = (
+    agentId: string,
+    sessionId: string,
+    turnNo: unknown,
+  ): Record<string, unknown>[] => {
+    if (!agentId || !/^[0-9a-f]{16}$/.test(agentId) || turnNo === null || turnNo === undefined) {
+      return [];
+    }
+    const key = `${agentId}:${sessionId}`;
+    let list = exchangeCache.get(key);
+    if (!list) {
+      list = listAgentExchanges({ agentId, sessionId });
+      exchangeCache.set(key, list);
+    }
+    return list
+      .filter((exchange) => Number(exchange.turn_no) === Number(turnNo))
+      .sort((a, b) => Number(a.id) - Number(b.id));
+  };
+
+  type Entry = {
+    order: number;
+    oldId: number | null;
+    sessionId: string;
+    turnNo: number | null;
+    role: string;
+    agentId: string | null;
+    content: string;
+    createdAt: string;
+  };
+  const entries: Entry[] = oldMessages.map((message) => ({
+    order: Number(message.id) * 10,
+    oldId: Number(message.id),
+    sessionId: String(message.session_id ?? ''),
+    turnNo:
+      message.turn_no === null || message.turn_no === undefined
+        ? null
+        : Number(message.turn_no),
+    role: String(message.role ?? 'system'),
+    agentId:
+      message.agent_id === null || message.agent_id === undefined
+        ? null
+        : String(message.agent_id),
+    content: String(message.content ?? ''),
+    createdAt: String(message.created_at ?? nowIso()),
+  }));
+
+  const userKeys = new Set(
+    entries
+      .filter((entry) => entry.role === 'user' && entry.turnNo !== null)
+      .map((entry) => `${entry.sessionId}:${entry.turnNo}`),
+  );
+  let syntheticOrder = oldMessages.length * 10 + 5;
+  for (const round of oldRounds) {
+    const sessionId = String(round.session_id ?? '');
+    const turnNo = Number(round.turn_no);
+    const key = `${sessionId}:${turnNo}`;
+    if (userKeys.has(key)) continue;
+    const firstAgentEntry = entries.find(
+      (entry) =>
+        entry.sessionId === sessionId &&
+        entry.turnNo === turnNo &&
+        entry.role !== 'user',
+    );
+    entries.push({
+      order: firstAgentEntry ? firstAgentEntry.order - 1 : syntheticOrder++,
+      oldId: null,
+      sessionId,
+      turnNo,
+      role: 'user',
+      agentId: null,
+      content: String(round.user_content ?? ''),
+      createdAt: String(round.created_at ?? nowIso()),
+    });
+    userKeys.add(key);
+  }
+  entries.sort((a, b) => a.order - b.order);
+
+  db.exec('PRAGMA foreign_keys = OFF');
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    db.exec(`
+      DROP TABLE IF EXISTS discussion_message_activities;
+      DROP TABLE IF EXISTS discussion_mentions;
+      DROP TABLE IF EXISTS discussion_messages;
+      DROP TABLE IF EXISTS discussion_rounds;
+
+      CREATE TABLE discussion_rounds (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id  TEXT NOT NULL REFERENCES discussion_sessions(id) ON DELETE CASCADE,
+        turn_no     INTEGER,
+        role        TEXT NOT NULL CHECK (role IN ('user', 'agent', 'system')),
+        agent_id    TEXT REFERENCES agent_setting(id) ON DELETE SET NULL,
+        exchange_id INTEGER,
+        content     TEXT NOT NULL DEFAULT '',
+        created_at  TEXT NOT NULL
+      );
+
+      CREATE TABLE discussion_mentions (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id      TEXT NOT NULL REFERENCES discussion_sessions(id) ON DELETE CASCADE,
+        turn_no         INTEGER,
+        from_message_id INTEGER REFERENCES discussion_rounds(id) ON DELETE SET NULL,
+        from_agent_id   TEXT REFERENCES agent_setting(id) ON DELETE SET NULL,
+        to_agent_id     TEXT NOT NULL REFERENCES agent_setting(id) ON DELETE CASCADE,
+        source          TEXT NOT NULL CHECK (source IN ('user', 'agent')),
+        priority        INTEGER NOT NULL DEFAULT 1,
+        status          TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'canceled')),
+        created_at      TEXT NOT NULL
+      );
+    `);
+
+    const insertRound = db.prepare(
+      `INSERT INTO discussion_rounds
+         (session_id, turn_no, role, agent_id, exchange_id, content, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const oldMessageToNewId = new Map<number, number>();
+    const migratedAgentTurns = new Map<string, number>();
+
+    for (const entry of entries) {
+      if (entry.role === 'agent' && entry.agentId) {
+        const agentTurnKey = `${entry.sessionId}:${entry.turnNo}:${entry.agentId}`;
+        const existingLastId = migratedAgentTurns.get(agentTurnKey);
+        if (existingLastId !== undefined) {
+          if (entry.oldId !== null) oldMessageToNewId.set(entry.oldId, existingLastId);
+          continue;
+        }
+        const exchanges = exchangesFor(entry.agentId, entry.sessionId, entry.turnNo);
+        if (exchanges.length > 0) {
+          let lastId = 0;
+          for (const exchange of exchanges) {
+            const info = insertRound.run(
+              entry.sessionId,
+              entry.turnNo,
+              'agent',
+              entry.agentId,
+              Number(exchange.id),
+              '',
+              String(exchange.started_at ?? entry.createdAt),
+            );
+            lastId = Number(info.lastInsertRowid);
+          }
+          migratedAgentTurns.set(agentTurnKey, lastId);
+          if (entry.oldId !== null) oldMessageToNewId.set(entry.oldId, lastId);
+          continue;
+        }
+      }
+      const info = insertRound.run(
+        entry.sessionId,
+        entry.turnNo,
+        entry.role === 'agent' || entry.role === 'user' ? entry.role : 'system',
+        entry.role === 'agent' ? entry.agentId : null,
+        null,
+        entry.content,
+        entry.createdAt,
+      );
+      if (entry.oldId !== null) oldMessageToNewId.set(entry.oldId, Number(info.lastInsertRowid));
+    }
+
+    const insertMention = db.prepare(
+      `INSERT INTO discussion_mentions
+         (session_id, turn_no, from_message_id, from_agent_id, to_agent_id,
+          source, priority, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const mention of oldMentions) {
+      const oldFromMessageId =
+        mention.from_message_id === null || mention.from_message_id === undefined
+          ? null
+          : Number(mention.from_message_id);
+      const newFromMessageId =
+        oldFromMessageId === null ? null : oldMessageToNewId.get(oldFromMessageId) ?? null;
+      try {
+        insertMention.run(
+          String(mention.session_id ?? ''),
+          mention.turn_no === null || mention.turn_no === undefined
+            ? null
+            : Number(mention.turn_no),
+          newFromMessageId,
+          mention.from_agent_id === null || mention.from_agent_id === undefined
+            ? null
+            : String(mention.from_agent_id),
+          String(mention.to_agent_id ?? ''),
+          String(mention.source ?? 'user'),
+          Number(mention.priority ?? 1),
+          String(mention.status ?? 'pending'),
+          String(mention.created_at ?? nowIso()),
+        );
+      } catch {
+        // 旧数据可能引用了已删除的成员，迁移时跳过无法满足外键的点名记录。
+      }
+    }
+
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_discussion_rounds_agent_exchange
+        ON discussion_rounds (agent_id, exchange_id)
+       WHERE role = 'agent' AND agent_id IS NOT NULL AND exchange_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_discussion_rounds_session
+        ON discussion_rounds (session_id, id);
+      CREATE INDEX IF NOT EXISTS idx_discussion_rounds_session_turn
+        ON discussion_rounds (session_id, turn_no, id);
+      CREATE INDEX IF NOT EXISTS idx_discussion_mentions_pending
+        ON discussion_mentions (session_id, status, id);
+    `);
+    db.exec('COMMIT');
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // 事务可能尚未开始
+    }
+    throw error;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
   }
 }
 
@@ -616,60 +876,27 @@ export function ensureDiscussionTables(): void {
       ON discussion_member_state_events (session_id, agent_id, id);
 
     CREATE TABLE IF NOT EXISTS discussion_rounds (
-      session_id   TEXT NOT NULL REFERENCES discussion_sessions(id) ON DELETE CASCADE,
-      turn_no      INTEGER NOT NULL,
-      user_content TEXT NOT NULL,
-      replies_json TEXT NOT NULL DEFAULT '[]',
-      created_at   TEXT NOT NULL,
-      updated_at   TEXT NOT NULL,
-      PRIMARY KEY (session_id, turn_no)
-    );
-
-    CREATE TABLE IF NOT EXISTS discussion_messages (
-      id            INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id    TEXT NOT NULL REFERENCES discussion_sessions(id) ON DELETE CASCADE,
-      turn_no       INTEGER,
-      agent_id      TEXT REFERENCES agent_setting(id) ON DELETE SET NULL,
-      role          TEXT NOT NULL CHECK (role IN ('user', 'agent', 'system')),
-      content       TEXT NOT NULL DEFAULT '',
-      mentions_json TEXT,
-      status        TEXT NOT NULL DEFAULT 'done'
-                    CHECK (status IN ('streaming', 'done', 'stopped', 'error')),
-      created_at    TEXT NOT NULL,
-      FOREIGN KEY (session_id, turn_no)
-        REFERENCES discussion_rounds(session_id, turn_no) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS discussion_message_activities (
-      id             INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id     TEXT NOT NULL REFERENCES discussion_sessions(id) ON DELETE CASCADE,
-      turn_no        INTEGER,
-      message_id     INTEGER NOT NULL REFERENCES discussion_messages(id) ON DELETE CASCADE,
-      seq            INTEGER NOT NULL,
-      kind           TEXT NOT NULL CHECK (kind IN ('text', 'tool')),
-      text           TEXT NOT NULL DEFAULT '',
-      agent_id       TEXT,
-      tool_call_id   TEXT,
-      tool_call_db_id INTEGER,
-      created_at     TEXT NOT NULL,
-      UNIQUE (message_id, seq),
-      FOREIGN KEY (session_id, turn_no)
-        REFERENCES discussion_rounds(session_id, turn_no) ON DELETE CASCADE
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id  TEXT NOT NULL REFERENCES discussion_sessions(id) ON DELETE CASCADE,
+      turn_no     INTEGER,
+      role        TEXT NOT NULL CHECK (role IN ('user', 'agent', 'system')),
+      agent_id    TEXT REFERENCES agent_setting(id) ON DELETE SET NULL,
+      exchange_id INTEGER,
+      content     TEXT NOT NULL DEFAULT '',
+      created_at  TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS discussion_mentions (
-      id             INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id     TEXT NOT NULL REFERENCES discussion_sessions(id) ON DELETE CASCADE,
-      turn_no        INTEGER,
-      from_message_id INTEGER REFERENCES discussion_messages(id) ON DELETE CASCADE,
-      from_agent_id  TEXT REFERENCES agent_setting(id) ON DELETE SET NULL,
-      to_agent_id    TEXT NOT NULL REFERENCES agent_setting(id) ON DELETE CASCADE,
-      source         TEXT NOT NULL CHECK (source IN ('user', 'agent')),
-      priority       INTEGER NOT NULL DEFAULT 1,
-      status         TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'canceled')),
-      created_at     TEXT NOT NULL,
-      FOREIGN KEY (session_id, turn_no)
-        REFERENCES discussion_rounds(session_id, turn_no) ON DELETE CASCADE
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id      TEXT NOT NULL REFERENCES discussion_sessions(id) ON DELETE CASCADE,
+      turn_no         INTEGER,
+      from_message_id INTEGER REFERENCES discussion_rounds(id) ON DELETE SET NULL,
+      from_agent_id   TEXT REFERENCES agent_setting(id) ON DELETE SET NULL,
+      to_agent_id     TEXT NOT NULL REFERENCES agent_setting(id) ON DELETE CASCADE,
+      source          TEXT NOT NULL CHECK (source IN ('user', 'agent')),
+      priority        INTEGER NOT NULL DEFAULT 1,
+      status          TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'canceled')),
+      created_at      TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS discussion_agent_files (
@@ -686,12 +913,6 @@ export function ensureDiscussionTables(): void {
       created_at TEXT NOT NULL
     );
 
-    CREATE INDEX IF NOT EXISTS idx_discussion_messages_session
-      ON discussion_messages (session_id, id);
-    CREATE INDEX IF NOT EXISTS idx_discussion_message_activities_message
-      ON discussion_message_activities (message_id, seq);
-    CREATE INDEX IF NOT EXISTS idx_discussion_mentions_pending
-      ON discussion_mentions (session_id, status, id);
     CREATE INDEX IF NOT EXISTS idx_discussion_agent_files_agent
       ON discussion_agent_files (agent_id, created_at);
   `);
@@ -706,17 +927,6 @@ export function ensureDiscussionTables(): void {
     ['chapter_selection', 'ALTER TABLE discussion_agent_files ADD COLUMN chapter_selection TEXT'],
   ] as const) {
     if (!fileColumns.some((column) => column.name === name)) getDb().exec(ddl);
-  }
-
-  const messageColumns = getDb()
-    .prepare('PRAGMA table_info(discussion_messages)')
-    .all() as { name: string }[];
-  if (!messageColumns.some((column) => column.name === 'status')) {
-    getDb().exec(
-      `ALTER TABLE discussion_messages
-         ADD COLUMN status TEXT NOT NULL DEFAULT 'done'
-         CHECK (status IN ('streaming', 'done', 'stopped', 'error'))`,
-    );
   }
 
   const agentColumns = getDb()
@@ -770,39 +980,21 @@ export function ensureDiscussionTables(): void {
     "ALTER TABLE agent_setting ADD COLUMN model_context_source TEXT NOT NULL DEFAULT 'manual'",
   );
 
-  const activityColumns = getDb()
-    .prepare('PRAGMA table_info(discussion_message_activities)')
-    .all() as { name: string }[];
-  if (!activityColumns.some((column) => column.name === 'agent_id')) {
-    getDb().exec('ALTER TABLE discussion_message_activities ADD COLUMN agent_id TEXT');
-  }
-
-  // 一个 worker 在同一轮只允许一条正文消息；先清理历史重复，再建唯一索引兜底
-  getDb().exec(`
-    DELETE FROM discussion_messages
-     WHERE id IN (
-       SELECT id FROM (
-         SELECT id,
-                ROW_NUMBER() OVER (
-                  PARTITION BY session_id, turn_no, agent_id
-                  ORDER BY id ASC
-                ) AS rn
-           FROM discussion_messages
-          WHERE role = 'agent'
-            AND turn_no IS NOT NULL
-            AND agent_id IS NOT NULL
-       ) WHERE rn > 1
-     )
-  `);
-
-  getDb().exec(`
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_discussion_messages_agent_turn
-      ON discussion_messages (session_id, turn_no, agent_id)
-     WHERE role = 'agent' AND turn_no IS NOT NULL AND agent_id IS NOT NULL
-  `);
-
   migrateLegacyAiSettings();
   migratePrivateExchangeTurnNos();
+  migrateMessageRowsSchema();
+
+  getDb().exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_discussion_rounds_agent_exchange
+      ON discussion_rounds (agent_id, exchange_id)
+     WHERE role = 'agent' AND agent_id IS NOT NULL AND exchange_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_discussion_rounds_session
+      ON discussion_rounds (session_id, id);
+    CREATE INDEX IF NOT EXISTS idx_discussion_rounds_session_turn
+      ON discussion_rounds (session_id, turn_no, id);
+    CREATE INDEX IF NOT EXISTS idx_discussion_mentions_pending
+      ON discussion_mentions (session_id, status, id);
+  `);
 
   ensured = true;
 }
@@ -849,12 +1041,6 @@ function parseJsonArray(value: unknown): unknown[] {
   } catch {
     return [];
   }
-}
-
-function parseReplyIds(value: unknown): number[] {
-  return parseJsonArray(value)
-    .map(Number)
-    .filter((id) => Number.isInteger(id) && id > 0);
 }
 
 function parsePinnedMaterials(value: unknown): DiscussionPinnedMaterial[] {
@@ -943,30 +1129,152 @@ function toSession(r: Record<string, unknown>): DiscussionSession {
   };
 }
 
-function toMessage(r: Record<string, unknown>): DiscussionMessage {
-  let mentions: string[] = [];
-  if (typeof r.mentions_json === 'string') {
-    try {
-      const parsed = JSON.parse(r.mentions_json);
-      if (Array.isArray(parsed)) mentions = parsed.map(String);
-    } catch {
-      mentions = [];
-    }
+interface DiscussionMessageGroup {
+  representativeId: number;
+  rowIds: number[];
+  exchangeIds: number[];
+  role: DiscussionRole;
+  turnNo: number | null;
+  agentId: string | null;
+  agentName: string | null;
+  content: string;
+  createdAt: string;
+}
+
+function loadMessageGroups(sessionId: string): {
+  groups: DiscussionMessageGroup[];
+  statusByTurnAgent: Map<string, DiscussionMemberRunStatus>;
+} {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT r.id, r.session_id, r.turn_no, r.role, r.agent_id, r.exchange_id, r.content, r.created_at,
+              a.name AS agent_name
+         FROM discussion_rounds r
+         LEFT JOIN agent_setting a ON a.id = r.agent_id
+        WHERE r.session_id = ?
+        ORDER BY r.id ASC`,
+    )
+    .all(sessionId) as Record<string, unknown>[];
+
+  const statusByTurnAgent = new Map<string, DiscussionMemberRunStatus>();
+  const stateRows = db
+    .prepare(
+      `SELECT turn_no, agent_id, status
+         FROM discussion_member_state_events
+        WHERE session_id = ? AND event_type = 'status' AND agent_id IS NOT NULL
+        ORDER BY id ASC`,
+    )
+    .all(sessionId) as Record<string, unknown>[];
+  for (const row of stateRows) {
+    const turnNo = row.turn_no === null || row.turn_no === undefined ? null : Number(row.turn_no);
+    if (turnNo === null) continue;
+    const status = String(row.status ?? '');
+    if (!status) continue;
+    statusByTurnAgent.set(
+      `${turnNo}:${String(row.agent_id)}`,
+      status as DiscussionMemberRunStatus,
+    );
   }
 
-  return {
-    id: Number(r.id),
-    sessionId: String(r.session_id),
-    turnNo: r.turn_no === null || r.turn_no === undefined ? null : Number(r.turn_no),
-    agentId: r.agent_id === null || r.agent_id === undefined ? null : String(r.agent_id),
-    agentName: r.agent_name === null || r.agent_name === undefined ? null : String(r.agent_name),
-    role: String(r.role) as DiscussionRole,
-    content: String(r.content),
-    reasoning: null,
-    mentions,
-    status: (String(r.status ?? 'done') as DiscussionMessage['status']),
-    createdAt: String(r.created_at),
-  };
+  const groups: DiscussionMessageGroup[] = [];
+  const agentGroups = new Map<string, DiscussionMessageGroup>();
+  for (const row of rows) {
+    const role = String(row.role) as DiscussionRole;
+    const turnNo = row.turn_no === null || row.turn_no === undefined ? null : Number(row.turn_no);
+    const agentId =
+      row.agent_id === null || row.agent_id === undefined ? null : String(row.agent_id);
+    const agentName =
+      row.agent_name === null || row.agent_name === undefined ? null : String(row.agent_name);
+    const content = String(row.content ?? '');
+    const createdAt = String(row.created_at);
+
+    if (role === 'agent' && agentId) {
+      const key = turnNo === null ? `row:${String(row.id)}` : `${turnNo}:${agentId}`;
+      const existing = agentGroups.get(key);
+      if (existing) {
+        existing.representativeId = Number(row.id);
+        existing.rowIds.push(Number(row.id));
+        if (row.exchange_id !== null && row.exchange_id !== undefined) {
+          existing.exchangeIds.push(Number(row.exchange_id));
+        }
+        if (!existing.agentName && agentName) existing.agentName = agentName;
+        if (content) existing.content = content;
+        continue;
+      }
+      const group: DiscussionMessageGroup = {
+        representativeId: Number(row.id),
+        rowIds: [Number(row.id)],
+        exchangeIds:
+          row.exchange_id === null || row.exchange_id === undefined
+            ? []
+            : [Number(row.exchange_id)],
+        role,
+        turnNo,
+        agentId,
+        agentName,
+        content,
+        createdAt,
+      };
+      agentGroups.set(key, group);
+      groups.push(group);
+      continue;
+    }
+
+    groups.push({
+      representativeId: Number(row.id),
+      rowIds: [Number(row.id)],
+      exchangeIds: [],
+      role,
+      turnNo,
+      agentId,
+      agentName,
+      content,
+      createdAt,
+    });
+  }
+
+  return { groups, statusByTurnAgent };
+}
+
+function loadExchangesForGroups(
+  sessionId: string,
+  groups: DiscussionMessageGroup[],
+): Map<string, Map<number, Record<string, unknown>>> {
+  const byAgent = new Map<string, Map<number, Record<string, unknown>>>();
+  for (const group of groups) {
+    if (group.role !== 'agent' || !group.agentId || group.exchangeIds.length === 0) continue;
+    if (byAgent.has(group.agentId)) continue;
+    const exchanges = listAgentExchanges({ agentId: group.agentId, sessionId });
+    const map = new Map<number, Record<string, unknown>>();
+    for (const exchange of exchanges) {
+      map.set(Number(exchange.id), exchange);
+    }
+    byAgent.set(group.agentId, map);
+  }
+  return byAgent;
+}
+
+function getGroupExchanges(
+  group: DiscussionMessageGroup,
+  exchangesByAgent: Map<string, Map<number, Record<string, unknown>>>,
+): Record<string, unknown>[] {
+  if (group.role !== 'agent' || !group.agentId || group.exchangeIds.length === 0) return [];
+  const exchangeMap = exchangesByAgent.get(group.agentId);
+  if (!exchangeMap) return [];
+  return group.exchangeIds
+    .map((id) => exchangeMap.get(id))
+    .filter((item): item is Record<string, unknown> => Boolean(item))
+    .sort((a, b) => Number(a.id) - Number(b.id));
+}
+
+function deriveMessageStatus(
+  status: DiscussionMemberRunStatus | undefined,
+): DiscussionMessage['status'] {
+  if (status === 'stopped') return 'stopped';
+  if (status === 'error') return 'error';
+  if (status === 'running') return 'streaming';
+  return 'done';
 }
 
 function toMention(r: Record<string, unknown>): DiscussionMention {
@@ -1423,88 +1731,101 @@ export async function removeMember(sessionId: string, agentId: string): Promise<
 
 export async function listMessages(sessionId: string): Promise<DiscussionMessage[]> {
   ensureDiscussionTables();
-  const rows = getDb()
+  const db = getDb();
+  const { groups, statusByTurnAgent } = loadMessageGroups(sessionId);
+  const exchangesByAgent = loadExchangesForGroups(sessionId, groups);
+
+  const userMentions = new Map<number, string[]>();
+  const agentMentions = new Map<string, string[]>();
+  const mentionRows = db
     .prepare(
-      `SELECT m.*, a.name AS agent_name
-         FROM discussion_messages m
-         LEFT JOIN agent_setting a ON a.id = m.agent_id
-        WHERE m.session_id = ?
-        ORDER BY m.id ASC`,
+      `SELECT turn_no, from_agent_id, to_agent_id, source
+         FROM discussion_mentions
+        WHERE session_id = ?
+        ORDER BY id ASC`,
     )
     .all(sessionId) as Record<string, unknown>[];
-  const messages = rows.map(toMessage);
-
-  // replies_json 决定同一轮内智能体回复的展示顺序；系统消息和其他轮次保持原位置。
-  const replyRanks = new Map<number, Map<number, number>>();
-  const roundRows = getDb()
-    .prepare('SELECT turn_no, replies_json FROM discussion_rounds WHERE session_id = ?')
-    .all(sessionId) as { turn_no: number; replies_json: string }[];
-  for (const round of roundRows) {
-    const turnNo = Number(round.turn_no);
-    const ranks = new Map<number, number>();
-    parseReplyIds(round.replies_json).forEach((id, index) => {
-      if (!ranks.has(id)) ranks.set(id, index);
-    });
-    if (ranks.size > 0) replyRanks.set(turnNo, ranks);
+  for (const row of mentionRows) {
+    const turnNo = row.turn_no === null || row.turn_no === undefined ? null : Number(row.turn_no);
+    if (turnNo === null) continue;
+    const toAgentId = String(row.to_agent_id ?? '');
+    if (!toAgentId) continue;
+    const source = String(row.source ?? 'user');
+    if (source === 'user') {
+      const list = userMentions.get(turnNo) ?? [];
+      if (!list.includes(toAgentId)) list.push(toAgentId);
+      userMentions.set(turnNo, list);
+      continue;
+    }
+    const fromAgentId =
+      row.from_agent_id === null || row.from_agent_id === undefined
+        ? null
+        : String(row.from_agent_id);
+    if (!fromAgentId) continue;
+    const key = `${turnNo}:${fromAgentId}`;
+    const list = agentMentions.get(key) ?? [];
+    if (!list.includes(toAgentId)) list.push(toAgentId);
+    agentMentions.set(key, list);
   }
 
-  if (replyRanks.size > 0) {
-    const positionsByTurn = new Map<number, number[]>();
-    messages.forEach((message, index) => {
-      if (
-        message.role === 'agent' &&
-        message.turnNo !== null &&
-        replyRanks.has(message.turnNo)
-      ) {
-        const positions = positionsByTurn.get(message.turnNo) ?? [];
-        positions.push(index);
-        positionsByTurn.set(message.turnNo, positions);
+  const messages: DiscussionMessage[] = [];
+  for (const group of groups) {
+    if (group.role === 'agent' && group.agentId) {
+      const exchanges = getGroupExchanges(group, exchangesByAgent);
+      let content = group.content;
+      let reasoning: string | null = null;
+      if (exchanges.length > 0) {
+        for (let index = exchanges.length - 1; index >= 0; index -= 1) {
+          const text = String(exchanges[index].response_text ?? '').trim();
+          if (text) {
+            content = text;
+            break;
+          }
+        }
+        const parts = exchanges
+          .map((exchange) => String(exchange.reasoning ?? ''))
+          .filter(Boolean);
+        reasoning = parts.length > 0 ? parts.join('\n') : null;
       }
-    });
-
-    for (const [turnNo, positions] of positionsByTurn) {
-      const ranks = replyRanks.get(turnNo)!;
-      const ordered = positions
-        .map((position) => messages[position])
-        .sort((a, b) => {
-          const aRank = ranks.get(a.id);
-          const bRank = ranks.get(b.id);
-          if (aRank !== undefined && bRank !== undefined) return aRank - bRank;
-          if (aRank !== undefined) return -1;
-          if (bRank !== undefined) return 1;
-          return a.id - b.id;
-        });
-      positions.forEach((position, index) => {
-        messages[position] = ordered[index];
+      messages.push({
+        id: group.representativeId,
+        sessionId,
+        turnNo: group.turnNo,
+        agentId: group.agentId,
+        agentName: group.agentName,
+        role: 'agent',
+        content,
+        reasoning,
+        mentions:
+          group.turnNo === null
+            ? []
+            : agentMentions.get(`${group.turnNo}:${group.agentId}`) ?? [],
+        status: deriveMessageStatus(
+          group.turnNo === null
+            ? undefined
+            : statusByTurnAgent.get(`${group.turnNo}:${group.agentId}`),
+        ),
+        createdAt: group.createdAt,
       });
+      continue;
     }
+    messages.push({
+      id: group.representativeId,
+      sessionId,
+      turnNo: group.turnNo,
+      agentId: group.agentId,
+      agentName: group.agentName,
+      role: group.role,
+      content: group.content,
+      reasoning: null,
+      mentions:
+        group.role === 'user' && group.turnNo !== null
+          ? userMentions.get(group.turnNo) ?? []
+          : [],
+      status: 'done',
+      createdAt: group.createdAt,
+    });
   }
-
-  const agentIds = new Set<string>();
-  for (const message of messages) {
-    if (message.agentId && /^[0-9a-f]{16}$/.test(message.agentId)) agentIds.add(message.agentId);
-  }
-
-  for (const agentId of agentIds) {
-    const exchanges = listAgentExchanges({ agentId, sessionId });
-    const agentMessages = messages.filter((message) => message.agentId === agentId);
-
-    for (let index = 0; index < agentMessages.length; index += 1) {
-      const message = agentMessages[index];
-      const from = Date.parse(message.createdAt) || 0;
-      const next = agentMessages[index + 1];
-      const to = next ? Date.parse(next.createdAt) || Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER;
-      const parts = exchanges
-        .filter((exchange) => {
-          const at = Date.parse(String(exchange.started_at ?? '')) || 0;
-          return at >= from && at < to;
-        })
-        .map((exchange) => String(exchange.reasoning ?? ''))
-        .filter(Boolean);
-      message.reasoning = parts.length > 0 ? parts.join('\n') : null;
-    }
-  }
-
   return messages;
 }
 
@@ -1512,75 +1833,61 @@ export async function listMessageActivities(
   sessionId: string,
 ): Promise<DiscussionMessageActivity[]> {
   ensureDiscussionTables();
-  const rows = getDb()
-    .prepare(
-      `SELECT * FROM discussion_message_activities
-        WHERE session_id = ?
-        ORDER BY message_id ASC, seq ASC`,
-    )
-    .all(sessionId) as Record<string, unknown>[];
-  return rows.map((r) => ({
-    id: Number(r.id),
-    sessionId: String(r.session_id),
-    turnNo: r.turn_no === null || r.turn_no === undefined ? null : Number(r.turn_no),
-    messageId: Number(r.message_id),
-    seq: Number(r.seq),
-    kind: String(r.kind) as DiscussionMessageActivityKind,
-    text: String(r.text ?? ''),
-    agentId:
-      r.agent_id === null || r.agent_id === undefined ? null : String(r.agent_id),
-    toolCallId: r.tool_call_id === null || r.tool_call_id === undefined ? null : String(r.tool_call_id),
-    toolCallDbId:
-      r.tool_call_db_id === null || r.tool_call_db_id === undefined
-        ? null
-        : Number(r.tool_call_db_id),
-    createdAt: String(r.created_at),
-  }));
-}
+  const { groups } = loadMessageGroups(sessionId);
+  const exchangesByAgent = loadExchangesForGroups(sessionId, groups);
+  const activities: DiscussionMessageActivity[] = [];
+  let activityId = 1;
 
-export async function appendMessageActivity(input: {
-  sessionId: string;
-  turnNo: number | null;
-  messageId: number;
-  seq: number;
-  kind: DiscussionMessageActivityKind;
-  text?: string;
-  agentId?: string | null;
-  toolCallId?: string | null;
-  toolCallDbId?: number | null;
-}): Promise<DiscussionMessageActivity> {
-  ensureDiscussionTables();
-  const createdAt = nowIso();
-  const id = await writeSqlInsert(
-    `INSERT INTO discussion_message_activities
-       (session_id, turn_no, message_id, seq, kind, text, agent_id, tool_call_id, tool_call_db_id, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      input.sessionId,
-      input.turnNo,
-      input.messageId,
-      input.seq,
-      input.kind,
-      input.text ?? '',
-      input.agentId ?? null,
-      input.toolCallId ?? null,
-      input.toolCallDbId ?? null,
-      createdAt,
-    ],
-  );
-  return {
-    id,
-    sessionId: input.sessionId,
-    turnNo: input.turnNo,
-    messageId: input.messageId,
-    seq: input.seq,
-    kind: input.kind,
-    text: input.text ?? '',
-    agentId: input.agentId ?? null,
-    toolCallId: input.toolCallId ?? null,
-    toolCallDbId: input.toolCallDbId ?? null,
-    createdAt,
-  };
+  for (const group of groups) {
+    if (group.role !== 'agent' || !group.agentId) continue;
+    const exchanges = getGroupExchanges(group, exchangesByAgent);
+    if (exchanges.length === 0) continue;
+
+    let seq = 0;
+    const push = (item: {
+      kind: DiscussionMessageActivityKind;
+      text?: string;
+      toolCallId?: string | null;
+      createdAt: string;
+    }) => {
+      seq += 1;
+      activities.push({
+        id: activityId++,
+        sessionId,
+        turnNo: group.turnNo,
+        messageId: group.representativeId,
+        seq,
+        kind: item.kind,
+        text: item.text ?? '',
+        agentId: group.agentId,
+        toolCallId: item.toolCallId ?? null,
+        toolCallDbId: null,
+        createdAt: item.createdAt,
+      });
+    };
+
+    for (const exchange of exchanges) {
+      const createdAt = String(exchange.ended_at ?? exchange.started_at ?? group.createdAt);
+      const text = String(exchange.response_text ?? '').trim();
+      if (text) {
+        push({ kind: 'text', text, createdAt });
+      }
+      const calls = parseJsonArray(exchange.tool_calls_json);
+      for (const call of calls) {
+        if (!call || typeof call !== 'object') continue;
+        const item = call as Record<string, unknown>;
+        const toolCallId = String(item.toolCallId ?? item.tool_call_id ?? item.id ?? '');
+        if (!toolCallId) continue;
+        push({
+          kind: 'tool',
+          toolCallId,
+          createdAt: String(item.startedAt ?? item.started_at ?? createdAt),
+        });
+      }
+    }
+  }
+
+  return activities;
 }
 
 function toToolCall(r: Record<string, unknown>): DiscussionToolCall {
@@ -1640,35 +1947,19 @@ export async function listToolCalls(sessionId: string): Promise<DiscussionToolCa
   const ids = new Set<string>();
   for (const row of db
     .prepare(
-      `SELECT agent_id AS agentId
-         FROM discussion_messages
-        WHERE session_id = ? AND agent_id IS NOT NULL
-        UNION
-       SELECT agent_id AS agentId
-         FROM discussion_message_activities
-        WHERE session_id = ? AND agent_id IS NOT NULL`,
+      `SELECT agent_id FROM discussion_members WHERE session_id = ?
+       UNION
+       SELECT DISTINCT agent_id FROM discussion_rounds
+        WHERE session_id = ? AND role = 'agent' AND agent_id IS NOT NULL`,
     )
-    .all(sessionId, sessionId) as { agentId: string }[]) {
-    if (/^[0-9a-f]{16}$/.test(row.agentId)) ids.add(row.agentId);
+    .all(sessionId, sessionId) as { agent_id: string }[]) {
+    if (/^[0-9a-f]{16}$/.test(row.agent_id)) ids.add(String(row.agent_id));
   }
 
   const agentNames = new Map(
     (db.prepare('SELECT id, name FROM agent_setting').all() as { id: string; name: string }[]).map(
       (row) => [String(row.id), String(row.name)],
     ),
-  );
-  const roundByTool = new Map(
-    (db
-      .prepare(
-        `SELECT tool_call_id, turn_no
-           FROM discussion_message_activities
-          WHERE session_id = ? AND kind = 'tool'
-            AND tool_call_id IS NOT NULL AND turn_no IS NOT NULL`,
-      )
-      .all(sessionId) as { tool_call_id: string; turn_no: number }[]).map((row) => [
-      String(row.tool_call_id),
-      Number(row.turn_no),
-    ]),
   );
 
   const rows: DiscussionToolCall[] = [];
@@ -1679,8 +1970,6 @@ export async function listToolCalls(sessionId: string): Promise<DiscussionToolCa
   }
 
   for (const row of rows) {
-    const roundNo = roundByTool.get(String(row.details.toolCallId ?? ''));
-    if (roundNo !== undefined) row.roundNo = roundNo;
     if (!row.agentName || row.agentName === '未知成员') {
       row.agentName = row.agentId ? agentNames.get(row.agentId) ?? '未知成员' : '未知成员';
     }
@@ -1692,25 +1981,14 @@ export async function listToolCalls(sessionId: string): Promise<DiscussionToolCa
 export async function createRound(input: {
   sessionId: string;
   roundNo: number;
-  userContent: string;
+  userContent?: string;
 }): Promise<void> {
   ensureDiscussionTables();
   const now = nowIso();
-  await writeSqlBatch({
-    transaction: true,
-    statements: [
-      {
-        sql: `INSERT INTO discussion_rounds
-                (session_id, turn_no, user_content, replies_json, created_at, updated_at)
-              VALUES (?, ?, ?, '[]', ?, ?)`,
-        params: [input.sessionId, input.roundNo, input.userContent, now, now],
-      },
-      {
-        sql: 'UPDATE discussion_sessions SET turn_no = ?, updated_at = ? WHERE id = ?',
-        params: [input.roundNo, now, input.sessionId],
-      },
-    ],
-  });
+  await writeSql(
+    'UPDATE discussion_sessions SET turn_no = ?, updated_at = ? WHERE id = ?',
+    [input.roundNo, now, input.sessionId],
+  );
 }
 
 async function appendHistorySnapshot(message: {
@@ -1757,59 +2035,29 @@ export async function appendMessage(input: {
   agentId: string | null;
   role: DiscussionRole;
   content: string;
-  mentions?: string[];
   status?: DiscussionMessage['status'];
   agentName?: string;
 }): Promise<number> {
   ensureDiscussionTables();
   const createdAt = nowIso();
-  const statements = [
-    {
-      sql: `INSERT INTO discussion_messages
-              (session_id, turn_no, agent_id, role, content, mentions_json, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      params: [
-        input.sessionId,
-        input.turnNo,
-        input.agentId,
-        input.role,
-        input.content,
-        input.mentions ? JSON.stringify(input.mentions) : null,
-        input.status ?? 'done',
-        createdAt,
-      ],
-    },
-  ];
-
-  if (input.role === 'agent' && input.turnNo !== null) {
-    statements.push({
-      sql: `UPDATE discussion_rounds
-               SET replies_json = CASE
-                     WHEN EXISTS (
-                       SELECT 1
-                         FROM json_each(replies_json)
-                        WHERE CAST(value AS INTEGER) = last_insert_rowid()
-                     )
-                     THEN replies_json
-                     ELSE json_insert(replies_json, '$[#]', last_insert_rowid())
-                   END,
-                   updated_at = ?
-             WHERE session_id = ? AND turn_no = ?`,
-      params: [createdAt, input.sessionId, input.turnNo],
-    });
-  }
-
-  const id = await writeSqlBatch({
-    transaction: true,
-    statements,
-    returnLastInsertRowid: true,
-  });
+  const role: DiscussionRole =
+    input.role === 'user' || input.role === 'system' ? input.role : 'system';
+  const id = await writeSqlInsert(
+    `INSERT INTO discussion_rounds
+       (session_id, turn_no, role, agent_id, exchange_id, content, created_at)
+     VALUES (?, ?, ?, ?, NULL, ?, ?)`,
+    [input.sessionId, input.turnNo, role, input.agentId, input.content, createdAt],
+  );
+  await writeSql(
+    'UPDATE discussion_sessions SET updated_at = ? WHERE id = ?',
+    [createdAt, input.sessionId],
+  );
   await appendHistorySnapshot({
     id,
     sessionId: input.sessionId,
     turnNo: input.turnNo,
     agentId: input.agentId,
-    role: input.role,
+    role,
     content: input.content,
     status: input.status ?? 'done',
     createdAt,
@@ -1819,111 +2067,70 @@ export async function appendMessage(input: {
   return id;
 }
 
-export async function findAgentMessage(
-  sessionId: string,
-  turnNo: number,
-  agentId: string,
-): Promise<number | undefined> {
+export async function appendAgentExchangeMessage(input: {
+  sessionId: string;
+  turnNo: number;
+  agentId: string;
+  exchangeId: number;
+  createdAt: string;
+}): Promise<number> {
   ensureDiscussionTables();
-  const row = getDb()
-    .prepare(
-      `SELECT id FROM discussion_messages
-        WHERE session_id = ? AND turn_no = ? AND agent_id = ? AND role = 'agent'
-        ORDER BY id ASC LIMIT 1`,
-    )
-    .get(sessionId, turnNo, agentId) as { id: number } | undefined;
-
-  return row ? Number(row.id) : undefined;
+  try {
+    return await writeSqlInsert(
+      `INSERT INTO discussion_rounds
+         (session_id, turn_no, role, agent_id, exchange_id, content, created_at)
+       VALUES (?, ?, 'agent', ?, ?, '', ?)`,
+      [input.sessionId, input.turnNo, input.agentId, input.exchangeId, input.createdAt],
+    );
+  } catch (error) {
+    const row = getDb()
+      .prepare(
+        `SELECT id
+           FROM discussion_rounds
+          WHERE role = 'agent' AND agent_id = ? AND exchange_id = ?
+          LIMIT 1`,
+      )
+      .get(input.agentId, input.exchangeId) as { id: number } | undefined;
+    if (row) return Number(row.id);
+    throw error;
+  }
 }
 
-export async function updateMessage(id: number, patch: {
-  content?: string;
-  mentions?: string[];
-  status?: DiscussionMessage['status'];
+export async function appendAgentMessageHistory(input: {
+  sessionId: string;
+  turnNo: number;
+  agentId: string;
+  messageId: number;
+  content: string;
+  status: DiscussionMessage['status'];
+  createdAt: string;
+  agentName?: string | null;
 }): Promise<void> {
   ensureDiscussionTables();
-  const fields: string[] = [];
-  const values: (string | number | null)[] = [];
-
-  if (patch.content !== undefined) {
-    fields.push('content = ?');
-    values.push(patch.content);
-  }
-  if (patch.mentions !== undefined) {
-    fields.push('mentions_json = ?');
-    values.push(JSON.stringify(patch.mentions));
-  }
-  if (patch.status !== undefined) {
-    fields.push('status = ?');
-    values.push(patch.status);
-  }
-  if (fields.length === 0) return;
-
-  values.push(id);
-  await writeSql(
-    `UPDATE discussion_messages SET ${fields.join(', ')} WHERE id = ?`,
-    values,
-  );
-
-  const row = getDb()
-    .prepare(
-      `SELECT m.*, a.name AS agent_name
-         FROM discussion_messages m
-         LEFT JOIN agent_setting a ON a.id = m.agent_id
-        WHERE m.id = ?`,
-    )
-    .get(id) as Record<string, unknown> | undefined;
-
-  if (!row) return;
-
-  const turnNo = row.turn_no === null || row.turn_no === undefined ? null : Number(row.turn_no);
-  if (patch.status !== undefined && turnNo !== null) {
-    await writeSql(
-      'UPDATE discussion_rounds SET updated_at = ? WHERE session_id = ? AND turn_no = ?',
-      [nowIso(), String(row.session_id), turnNo],
-    );
-  }
-
   await appendHistorySnapshot({
-    id,
-    sessionId: String(row.session_id),
-    turnNo,
-    agentId: row.agent_id === null || row.agent_id === undefined ? null : String(row.agent_id),
-    role: String(row.role) as DiscussionRole,
-    content: String(row.content ?? ''),
-    status: String(row.status ?? 'done') as DiscussionMessage['status'],
-    createdAt: String(row.created_at),
-    agentName: row.agent_name === null || row.agent_name === undefined ? undefined : String(row.agent_name),
+    id: input.messageId,
+    sessionId: input.sessionId,
+    turnNo: input.turnNo,
+    agentId: input.agentId,
+    role: 'agent',
+    content: input.content,
+    status: input.status,
+    createdAt: input.createdAt,
+    agentName: input.agentName ?? undefined,
   });
 }
 
 export async function deleteMessage(id: number): Promise<void> {
   ensureDiscussionTables();
   const row = getDb()
-    .prepare('SELECT session_id, turn_no, role FROM discussion_messages WHERE id = ?')
-    .get(id) as { session_id: string; turn_no: number | null; role: string } | undefined;
+    .prepare('SELECT session_id FROM discussion_rounds WHERE id = ?')
+    .get(id) as { session_id: string } | undefined;
   if (!row) return;
-
-  const statements: { sql: string; params: (string | number | null)[] }[] = [
-    {
-      sql: 'DELETE FROM discussion_messages WHERE id = ?',
-      params: [id],
-    },
-  ];
-  if (row.role === 'agent' && row.turn_no !== null) {
-    statements.push({
-      sql: `UPDATE discussion_rounds
-               SET replies_json = COALESCE((
-                     SELECT json_group_array(value)
-                       FROM json_each(replies_json)
-                      WHERE CAST(value AS INTEGER) <> ?
-                   ), '[]'),
-                   updated_at = ?
-             WHERE session_id = ? AND turn_no = ?`,
-      params: [id, nowIso(), row.session_id, Number(row.turn_no)],
-    });
-  }
-  await writeSqlBatch({ transaction: true, statements });
+  await writeSql('DELETE FROM discussion_rounds WHERE id = ?', [id]);
+  await writeSql(
+    'UPDATE discussion_sessions SET updated_at = ? WHERE id = ?',
+    [nowIso(), row.session_id],
+  );
 }
 
 export async function appendSystemNotice(sessionId: string, content: string): Promise<void> {
