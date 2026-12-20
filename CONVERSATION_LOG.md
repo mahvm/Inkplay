@@ -2001,3 +2001,7 @@ duration_ms
 ## 474 — 2026-12-20 13:03:56 CST
 
 嗯，好了，现在列出剧情交流还有那些表。我再审查。
+
+## 475 — 2026-12-20 15:14:39 CST
+
+嗯，discussion_mentions 和discussion_pinned_materials 这个表，不需要了，你觉得呢？
