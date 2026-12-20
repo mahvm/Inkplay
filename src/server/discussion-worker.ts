@@ -1,4 +1,5 @@
 import { END, START, StateGraph } from '@langchain/langgraph';
+import { nowIso } from './db.ts';
 import { z } from 'zod';
 import {
   type ChatToolCall,
@@ -39,11 +40,8 @@ import {
 } from './ai/tool-runtime.ts';
 import { listMcpAgentTools } from './ai/mcp/adapter.ts';
 import {
-  appendAgentRunEvent,
-  appendAgentToolCall,
-  appendAgentToolEvent,
-  finishAgentRun,
-  startAgentRun,
+  appendAgentExchange,
+  updateAgentExchangeToolCalls,
 } from './agent-private-db.ts';
 import {
   listManifestFiles,
@@ -426,6 +424,7 @@ export type WorkerLifecycleEvent =
 interface SlotState {
   processId: string;
   jobId: string;
+  exchangeId: number;
   sessionId: string;
   roundId: string;
   roundNo: number;
@@ -1275,9 +1274,39 @@ function pushToolEventAndTurn(
   slot: SlotState,
   observation: ToolObservation,
 ): ChatTurn[] {
-  writePrivateToolCall(slot, observation);
+  if (slot.exchangeId > 0) {
+    const details = observation.details ?? {};
+    updateAgentExchangeToolCalls({
+      agentId: slot.agentId,
+      exchangeId: slot.exchangeId,
+      results: [
+        {
+          toolCallId: observation.toolCallId,
+          result: observation.content,
+          status: observation.status,
+          ok: observation.ok,
+          code: observation.code ?? null,
+          evidence: observation.evidence,
+          details: {
+            ...details,
+            owner: typeof details.owner === 'string' ? details.owner : undefined,
+            toolId: typeof details.toolId === 'string' ? details.toolId : undefined,
+            capability: typeof details.capability === 'string' ? details.capability : undefined,
+            processId: slot.processId,
+            threadId: modelActor(slot.processId).threadId,
+          },
+          durationMs: observation.durationMs,
+          startedAt:
+            typeof details.startedAt === 'number'
+              ? new Date(details.startedAt).toISOString()
+              : new Date(observation.timestamp).toISOString(),
+          endedAt: new Date(observation.timestamp).toISOString(),
+        },
+      ],
+    });
+  }
+
   const endEvent = toolObservationToEvent(observation);
-  writePrivateToolEvent(slot, endEvent);
   slot.toolEvents.push(endEvent);
   return [
     ...state.turns,
@@ -1318,7 +1347,6 @@ function emitToolProgress(input: {
     phase: input.phase,
     source: input.source,
   };
-  writePrivateToolEvent(input.slot, event);
   input.slot.toolEvents.push(event);
 
   send({
@@ -1466,6 +1494,76 @@ function buildAgentGraph(deps: AgentGraphDeps) {
     };
   };
 
+  const writeAgentExchange = (input: {
+    meta: ModelCallMeta;
+    turns: ChatTurn[];
+    result: {
+      text: string;
+      reasoning: string;
+      usage?: unknown;
+      stopReason?: string;
+      toolCalls: ChatToolCall[];
+      truncated?: boolean;
+      incomplete?: boolean;
+    };
+    turnNo: number;
+    startedAt: number;
+    status?: string;
+    errorCode?: string | null;
+    errorMsg?: string | null;
+  }): void => {
+    const toolCalls = input.result.toolCalls.map((call, index) => {
+      const parsed = parseToolArguments(call.function.arguments);
+      const toolName = normalizeToolName(call.function.name);
+      const tool = toolByName.get(toolName);
+      const toolCallId =
+        String(call.id ?? call.callNo ?? `${input.meta.callId}:tool:${index + 1}`);
+      return {
+        toolCallId,
+        id: call.id ?? toolCallId,
+        name: toolName,
+        arguments: parsed.args,
+        result: '',
+        status: 'pending',
+        ok: true,
+        details: {
+          toolCallNo: call.callNo ?? `${input.meta.callId}:tool:${index + 1}`,
+          source: tool?.source ?? 'builtin',
+          owner: tool?.owner ?? 'core',
+          toolId: tool?.toolId ?? `builtin:core:${toolName}`,
+          capability: tool?.capability ?? 'read',
+          processId: slot.processId,
+          threadId: input.meta.threadId,
+        },
+      };
+    });
+
+    const endedAt = nowIso();
+    const record = appendAgentExchange({
+      agentId: slot.agentId,
+      processId: slot.processId,
+      threadId: input.meta.threadId,
+      sessionId: slot.sessionId,
+      turnNo: input.turnNo,
+      request: input.turns,
+      responseText: input.result.text || '',
+      reasoning: input.result.reasoning || '',
+      toolCalls,
+      model: job.settings.model,
+      baseUrl: job.settings.baseUrl,
+      usage: input.result.usage ?? {},
+      status:
+        input.status ??
+        (input.result.truncated || input.result.incomplete ? 'incomplete' : 'ok'),
+      errorCode: input.errorCode ?? null,
+      errorMsg: input.errorMsg ?? null,
+      startedAt: new Date(input.startedAt).toISOString(),
+      endedAt,
+      durationMs: Date.now() - input.startedAt,
+    });
+    slot.exchangeId = record.id;
+  };
+
   const finalizationSystemMessage = (reason: string, state: AgentState): string =>
     [
       '## Tool Finalization',
@@ -1591,6 +1689,14 @@ function buildAgentGraph(deps: AgentGraphDeps) {
         },
       },
     );
+
+    writeAgentExchange({
+      meta,
+      turns: callTurns,
+      result,
+      turnNo: turnIndex,
+      startedAt: streamStartedAt,
+    });
 
     logTiming(job.jobId, 'langgraph_think', {
       callId: meta.callId,
@@ -2221,6 +2327,14 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       },
     );
 
+    writeAgentExchange({
+      meta,
+      turns,
+      result,
+      turnNo: state.turnIndex + 1,
+      startedAt: streamStartedAt,
+    });
+
     logTiming(job.jobId, 'langgraph_finalize', {
       callId: meta.callId,
       inputId: meta.inputId,
@@ -2300,16 +2414,6 @@ function buildAgentGraph(deps: AgentGraphDeps) {
 async function run(job: DiscussionWorkerJob, slot: SlotState): Promise<void> {
   const controller = new AbortController();
   controllers.set(job.jobId, controller);
-
-  startAgentRun({
-    agentId: slot.agentId,
-    runId: slot.jobId,
-    processId: slot.processId,
-    threadId: modelActor(slot.processId).threadId,
-    sessionId: slot.sessionId,
-    roundId: slot.roundId,
-    metadata: { roundNo: slot.roundNo, generation: slot.generation },
-  });
 
   try {
     const buildStartedAt = Date.now();
@@ -2401,15 +2505,6 @@ async function run(job: DiscussionWorkerJob, slot: SlotState): Promise<void> {
     slot.status = 'error';
     maybeRelease(slot);
   } finally {
-    finishAgentRun({
-      agentId: slot.agentId,
-      runId: slot.jobId,
-      status: slot.status === 'done' ? 'done' : controller.signal.aborted ? 'stopped' : 'error',
-      stopReason: slot.status === 'done' ? 'done' : controller.signal.aborted ? 'aborted' : 'error',
-      finalReason: slot.resultText || null,
-      errorMsg: slot.error,
-    });
-    privateEventSeqByJob.delete(job.jobId);
     controllers.delete(job.jobId);
   }
 }
@@ -2521,90 +2616,9 @@ function drainToolEvents(slot: SlotState): ToolEvent[] {
   return events;
 }
 
-const privateEventSeqByJob = new Map<string, number>();
-
-function writePrivateLifecycleEvents(slot: SlotState, events: WorkerLifecycleEvent[]): void {
-  if (!slot.agentId || events.length === 0) return;
-  for (const event of events) {
-    const seq = (privateEventSeqByJob.get(slot.jobId) ?? 0) + 1;
-    privateEventSeqByJob.set(slot.jobId, seq);
-    appendAgentRunEvent({
-      agentId: slot.agentId,
-      runId: slot.jobId,
-      seq,
-      kind: event.type,
-      payload: event as unknown as Record<string, unknown>,
-    });
-  }
-}
-
-function writePrivateToolEvent(
-  slot: SlotState,
-  event: ToolEvent,
-): void {
-  if (!slot.agentId || !event.toolCallId) return;
-  appendAgentToolEvent({
-    agentId: slot.agentId,
-    toolCallId: event.toolCallId,
-    runId: slot.jobId,
-    phase: event.phase ?? 'end',
-    summary: event.summary,
-    resultExcerpt: event.result.slice(0, 4000),
-    status: event.status ?? 'ok',
-    ok: event.ok,
-    details: event.details ?? {},
-  });
-}
-
-function writePrivateToolCall(slot: SlotState, observation: ToolObservation): void {
-  if (!slot.agentId) return;
-  const details = observation.details ?? {};
-  const startedAt = typeof details.startedAt === 'number'
-    ? new Date(details.startedAt).toISOString()
-    : new Date(observation.timestamp).toISOString();
-
-  appendAgentToolCall({
-    agentId: slot.agentId,
-    agentName: slot.agentName,
-    toolCallId: observation.toolCallId,
-    toolCallNo:
-      typeof details.toolCallNo === 'string'
-        ? details.toolCallNo
-        : `${observation.toolCallId}`,
-    runId: slot.jobId,
-    turnId: details.turnId === undefined ? null : String(details.turnId),
-    modelCallId:
-      typeof details.modelCallId === 'string' ? details.modelCallId : null,
-    sessionId: slot.sessionId,
-    roundId: slot.roundId,
-    roundNo: slot.roundNo,
-    processId: slot.processId,
-    threadId: modelActor(slot.processId).threadId,
-    toolName: observation.name,
-    source: observation.source,
-    owner: typeof details.owner === 'string' ? details.owner : null,
-    toolId: typeof details.toolId === 'string' ? details.toolId : null,
-    capability: typeof details.capability === 'string' ? details.capability : null,
-    args: typeof details.args === 'object' && details.args !== null
-      ? details.args as Record<string, unknown>
-      : {},
-    result: observation.content,
-    status: observation.status,
-    ok: observation.ok,
-    code: observation.code ?? null,
-    evidence: observation.evidence,
-    details,
-    startedAt,
-    endedAt: new Date(observation.timestamp).toISOString(),
-    durationMs: observation.durationMs,
-    terminateVote: observation.terminateVote,
-  });
-}
-
 function drainLifecycleEvents(slot: SlotState): WorkerLifecycleEvent[] {
   const events = slot.lifecycleEvents;
   slot.lifecycleEvents = [];
-  writePrivateLifecycleEvents(slot, events);
   return events;
 }
 
@@ -2752,6 +2766,7 @@ process.on('message', (message: unknown) => {
     const slot: SlotState = {
       processId: String(input.processId ?? 'P000000'),
       jobId: input.job.jobId,
+      exchangeId: 0,
       sessionId: input.job.owner?.sessionId ?? '',
       roundId: input.job.owner?.roundId ?? '',
       roundNo: input.job.owner?.roundNo ?? 0,

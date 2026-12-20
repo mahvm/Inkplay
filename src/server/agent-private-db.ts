@@ -19,8 +19,229 @@ function json(value: unknown, fallback = '{}'): string {
   }
 }
 
+function parseJson(value: unknown, fallback: unknown = null): any {
+  if (typeof value !== 'string' || !value) return fallback;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return fallback;
+  }
+}
+
+function tableExists(db: DatabaseSync, name: string): boolean {
+  return Boolean(
+    db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
+  );
+}
+
 export function agentPrivateDbPath(agentId: string): string {
   return path.join(agentDirectory(agentId), DB_FILE);
+}
+
+function migrateLegacyPrivateDb(db: DatabaseSync, agentId: string): void {
+  const versionRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
+  const version = Number(versionRow?.user_version ?? 0);
+  const hasLegacy = tableExists(db, 'agent_run_events') || tableExists(db, 'agent_tool_calls');
+
+  if (version < 1 && hasLegacy) {
+    const events = tableExists(db, 'agent_run_events')
+      ? (db.prepare('SELECT * FROM agent_run_events ORDER BY id ASC').all() as Record<string, unknown>[])
+      : [];
+    const runs = tableExists(db, 'agent_runs')
+      ? new Map(
+          (db.prepare('SELECT * FROM agent_runs').all() as Record<string, unknown>[]).map((row) => [
+            String(row.run_id),
+            row,
+          ]),
+        )
+      : new Map<string, Record<string, unknown>>();
+    const tools = tableExists(db, 'agent_tool_calls')
+      ? (db.prepare('SELECT * FROM agent_tool_calls ORDER BY id ASC').all() as Record<string, unknown>[])
+      : [];
+    const reasonings = tableExists(db, 'agent_message_reasoning')
+      ? (db
+          .prepare('SELECT * FROM agent_message_reasoning ORDER BY updated_at ASC')
+          .all() as Record<string, unknown>[])
+      : [];
+
+    const grouped = new Map<
+      string,
+      { input?: Record<string, unknown>; output?: Record<string, unknown>; runId: string }
+    >();
+    for (const row of events) {
+      const payload = parseJson(row.payload_json, {}) as Record<string, unknown>;
+      const callId = String(payload.callId ?? '');
+      if (!callId) continue;
+      const group = grouped.get(callId) ?? { runId: String(row.run_id ?? '') };
+      if (String(row.kind) === 'model_input') group.input = row;
+      if (String(row.kind) === 'model_output') group.output = row;
+      grouped.set(callId, group);
+    }
+
+    const toolsByCall = new Map<string, Record<string, unknown>[]>();
+    for (const tool of tools) {
+      const callId = String(tool.model_call_id ?? '');
+      if (!callId) continue;
+      const list = toolsByCall.get(callId) ?? [];
+      list.push(tool);
+      toolsByCall.set(callId, list);
+    }
+
+    const rows = [...grouped.entries()].map(([callId, group]) => {
+      const inputRow = group.input ?? {};
+      const outputRow = group.output ?? {};
+      const inputPayload = parseJson(inputRow.payload_json, {}) as Record<string, unknown>;
+      const outputPayload = parseJson(outputRow.payload_json, {}) as Record<string, unknown>;
+      const run = runs.get(group.runId) ?? {};
+      const source = (inputPayload.source ?? {}) as Record<string, unknown>;
+      const turnMatch = String(inputPayload.turnId ?? '').match(/:turn:(\d+)$/);
+      const startedAt = String(inputRow.created_at ?? run.started_at ?? nowIso());
+      const endedAt = String(outputRow.created_at ?? run.ended_at ?? startedAt);
+      const durationMs = Math.max(0, Date.parse(endedAt) - Date.parse(startedAt)) || 0;
+      const toolCalls = (toolsByCall.get(callId) ?? []).map((tool) => ({
+        toolCallId: String(tool.tool_call_id ?? ''),
+        id: String(tool.tool_call_id ?? ''),
+        name: String(tool.tool_name ?? ''),
+        arguments: parseJson(tool.args_json, {}),
+        result: String(tool.result_text ?? ''),
+        summary: String((parseJson(tool.details_json, {}) as Record<string, unknown>).summary ?? ''),
+        status: String(tool.status ?? 'ok'),
+        ok: Number(tool.ok ?? 1) === 1,
+        code: tool.code ?? null,
+        evidence: parseJson(tool.evidence_json, []),
+        details: {
+          ...(parseJson(tool.details_json, {}) as Record<string, unknown>),
+          toolCallNo: String(tool.tool_call_no ?? ''),
+          source: String(tool.source ?? ''),
+          owner: String(tool.owner ?? ''),
+          toolId: String(tool.tool_id ?? ''),
+          capability: String(tool.capability ?? ''),
+          processId: String(tool.process_id ?? ''),
+          threadId: String(tool.thread_id ?? ''),
+          modelCallId: callId,
+        },
+        startedAt: String(tool.started_at ?? startedAt),
+        endedAt: String(tool.ended_at ?? endedAt),
+        durationMs: Number(tool.duration_ms ?? 0),
+      }));
+
+      return {
+        processId: String(inputPayload.processId ?? run.process_id ?? 'P000000'),
+        threadId: String(source.threadId ?? run.thread_id ?? 'P000000:T0001'),
+        sessionId: String(run.session_id ?? ''),
+        turnNo: Number(turnMatch?.[1] ?? 1),
+        requestJson: {
+          legacy: true,
+          callId,
+          inputId: String(inputPayload.inputId ?? ''),
+          outputId: String(outputPayload.outputId ?? ''),
+          turnId: String(inputPayload.turnId ?? ''),
+          messageCount: Number(inputPayload.messageCount ?? 0),
+          messageId: String(inputPayload.messageId ?? ''),
+          messageSeq: Number(inputPayload.messageSeq ?? 0),
+        },
+        responseText: '',
+        reasoning: '',
+        toolCalls,
+        model: String(run.metadata_json ? (parseJson(run.metadata_json, {}) as any).model ?? '' : ''),
+        baseUrl: '',
+        usageJson: {},
+        status: String(outputPayload.stopReason ?? 'ok') === 'error' ? 'error' : 'ok',
+        errorCode: null,
+        errorMsg: null,
+        startedAt,
+        endedAt,
+        durationMs,
+      };
+    });
+
+    rows.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
+
+    const seqBySession = new Map<string, number>();
+    const exchangeIdByKey = new Map<string, number>();
+    for (const row of rows) {
+      const seq = (seqBySession.get(row.sessionId) ?? 0) + 1;
+      seqBySession.set(row.sessionId, seq);
+      const created = db
+        .prepare(
+          `INSERT INTO agent_exchanges
+             (process_id, thread_id, agent_id, session_id, turn_no, seq,
+              request_json, response_text, reasoning, tool_calls_json,
+              model, base_url, usage_json, status, error_code, error_msg,
+              started_at, ended_at, duration_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          row.processId,
+          row.threadId,
+          agentId,
+          row.sessionId,
+          row.turnNo,
+          seq,
+          json(row.requestJson),
+          row.responseText,
+          row.reasoning,
+          json(row.toolCalls, '[]'),
+          row.model || null,
+          row.baseUrl || null,
+          json(row.usageJson),
+          row.status,
+          row.errorCode,
+          row.errorMsg,
+          row.startedAt,
+          row.endedAt,
+          row.durationMs,
+        );
+      const id = Number(created.lastInsertRowid);
+      exchangeIdByKey.set(`${row.sessionId}:${seq}`, id);
+    }
+
+    const orderedReasonings = [...reasonings].sort((a, b) =>
+      String(a.created_at ?? '').localeCompare(String(b.created_at ?? '')),
+    );
+    for (let index = 0; index < orderedReasonings.length; index += 1) {
+      const item = orderedReasonings[index];
+      const sessionId = String(item.session_id ?? '');
+      const reasoning = String(item.reasoning ?? '');
+      if (!reasoning) continue;
+      const from = String(item.created_at ?? '');
+      const next = orderedReasonings[index + 1];
+      const to = next ? String(next.created_at ?? '') : '';
+      const sql = to
+        ? `SELECT id, reasoning FROM agent_exchanges
+            WHERE session_id = ? AND agent_id = ? AND started_at >= ? AND started_at < ?
+            ORDER BY started_at ASC LIMIT 1`
+        : `SELECT id, reasoning FROM agent_exchanges
+            WHERE session_id = ? AND agent_id = ? AND started_at >= ?
+            ORDER BY started_at ASC LIMIT 1`;
+      const candidates = (to
+        ? db.prepare(sql).all(sessionId, agentId, from, to)
+        : db.prepare(sql).all(sessionId, agentId, from)) as {
+        id: number;
+        reasoning: string;
+      }[];
+      const target = candidates[0];
+      if (!target) continue;
+      const merged = target.reasoning ? `${target.reasoning}\n${reasoning}` : reasoning;
+      db.prepare('UPDATE agent_exchanges SET reasoning = ? WHERE id = ?').run(merged, target.id);
+    }
+  }
+
+  db.exec('PRAGMA user_version = 1');
+  for (const table of [
+    'agent_runs',
+    'agent_run_events',
+    'agent_model_calls',
+    'agent_tool_calls',
+    'agent_tool_events',
+    'agent_message_reasoning',
+    'agent_reflections',
+    'agent_memories',
+    'agent_context_snapshots',
+    'agent_state_checkpoints',
+  ]) {
+    db.exec(`DROP TABLE IF EXISTS ${table}`);
+  }
 }
 
 export function getAgentPrivateDb(agentId: string): DatabaseSync {
@@ -33,499 +254,171 @@ export function getAgentPrivateDb(agentId: string): DatabaseSync {
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA busy_timeout = 5000');
   db.exec(`
-    CREATE TABLE IF NOT EXISTS agent_runs (
-      run_id          TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS agent_exchanges (
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      process_id      TEXT NOT NULL,
+      thread_id       TEXT NOT NULL,
       agent_id        TEXT NOT NULL,
-      process_id      TEXT,
-      thread_id       TEXT,
-      session_id      TEXT,
-      round_id        TEXT,
-      status          TEXT NOT NULL DEFAULT 'running',
-      stop_reason     TEXT,
-      final_reason    TEXT,
-      started_at      TEXT NOT NULL,
-      ended_at        TEXT,
+      session_id      TEXT NOT NULL,
+      turn_no         INTEGER NOT NULL,
+      seq             INTEGER NOT NULL,
+
+      request_json    TEXT NOT NULL,
+      response_text   TEXT NOT NULL DEFAULT '',
+      reasoning       TEXT NOT NULL DEFAULT '',
+      tool_calls_json TEXT NOT NULL DEFAULT '[]',
+
+      model           TEXT,
+      base_url        TEXT,
+      usage_json      TEXT NOT NULL DEFAULT '{}',
+
+      status          TEXT NOT NULL DEFAULT 'ok',
       error_code      TEXT,
       error_msg       TEXT,
-      metadata_json   TEXT NOT NULL DEFAULT '{}'
+
+      started_at      TEXT NOT NULL,
+      ended_at        TEXT,
+      duration_ms     INTEGER NOT NULL DEFAULT 0,
+
+      UNIQUE (process_id, thread_id, agent_id, session_id, seq)
     );
 
-    CREATE TABLE IF NOT EXISTS agent_run_events (
-      id              INTEGER PRIMARY KEY AUTOINCREMENT,
-      run_id          TEXT NOT NULL,
-      turn_id         TEXT,
-      seq             INTEGER NOT NULL,
-      kind            TEXT NOT NULL,
-      payload_json    TEXT NOT NULL DEFAULT '{}',
-      created_at      TEXT NOT NULL,
-      UNIQUE (run_id, seq)
-    );
-
-    CREATE TABLE IF NOT EXISTS agent_model_calls (
-      call_id              TEXT PRIMARY KEY,
-      run_id               TEXT NOT NULL,
-      turn_id              TEXT,
-      phase                TEXT NOT NULL,
-      input_id             TEXT,
-      output_id            TEXT,
-      request_id           TEXT,
-      model                TEXT,
-      base_url             TEXT,
-      started_at           TEXT,
-      ended_at             TEXT,
-      duration_ms          INTEGER NOT NULL DEFAULT 0,
-      input_tokens         INTEGER NOT NULL DEFAULT 0,
-      output_tokens        INTEGER NOT NULL DEFAULT 0,
-      usage_source         TEXT,
-      stop_reason          TEXT,
-      truncated            INTEGER NOT NULL DEFAULT 0,
-      incomplete           INTEGER NOT NULL DEFAULT 0,
-      error_msg            TEXT,
-      settings_snapshot_json TEXT NOT NULL DEFAULT '{}'
-    );
-
-    CREATE TABLE IF NOT EXISTS agent_tool_calls (
-      id               INTEGER PRIMARY KEY AUTOINCREMENT,
-      tool_call_id     TEXT NOT NULL UNIQUE,
-      tool_call_no     TEXT,
-      run_id           TEXT,
-      turn_id          TEXT,
-      model_call_id    TEXT,
-      session_id       TEXT,
-      round_id         TEXT,
-      round_no         INTEGER NOT NULL DEFAULT 0,
-      agent_id         TEXT,
-      agent_name       TEXT,
-      process_id       TEXT,
-      thread_id        TEXT,
-      tool_name        TEXT NOT NULL,
-      source           TEXT,
-      owner            TEXT,
-      tool_id          TEXT,
-      capability       TEXT,
-      args_json        TEXT NOT NULL DEFAULT '{}',
-      result_text      TEXT NOT NULL DEFAULT '',
-      status           TEXT NOT NULL DEFAULT 'ok',
-      ok               INTEGER NOT NULL DEFAULT 1,
-      code             TEXT,
-      evidence_json    TEXT NOT NULL DEFAULT '[]',
-      details_json     TEXT NOT NULL DEFAULT '{}',
-      started_at       TEXT,
-      ended_at         TEXT,
-      duration_ms      INTEGER NOT NULL DEFAULT 0,
-      terminate_vote   INTEGER NOT NULL DEFAULT 0
-    );
-
-    CREATE TABLE IF NOT EXISTS agent_tool_events (
-      id               INTEGER PRIMARY KEY AUTOINCREMENT,
-      tool_call_id     TEXT NOT NULL,
-      run_id           TEXT,
-      seq              INTEGER NOT NULL,
-      phase            TEXT NOT NULL,
-      summary          TEXT NOT NULL DEFAULT '',
-      result_excerpt   TEXT NOT NULL DEFAULT '',
-      status           TEXT NOT NULL DEFAULT 'ok',
-      ok               INTEGER NOT NULL DEFAULT 1,
-      details_json     TEXT NOT NULL DEFAULT '{}',
-      created_at       TEXT NOT NULL,
-      UNIQUE (tool_call_id, seq)
-    );
-
-    CREATE TABLE IF NOT EXISTS agent_message_reasoning (
-      message_id       INTEGER PRIMARY KEY,
-      session_id       TEXT,
-      round_id         TEXT,
-      agent_id         TEXT NOT NULL,
-      reasoning        TEXT NOT NULL DEFAULT '',
-      created_at       TEXT NOT NULL,
-      updated_at       TEXT NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_agent_message_reasoning_session
-      ON agent_message_reasoning (session_id, message_id);
-
-    CREATE TABLE IF NOT EXISTS agent_reflections (
-      id               INTEGER PRIMARY KEY AUTOINCREMENT,
-      run_id           TEXT NOT NULL,
-      turn_id          TEXT,
-      complete         INTEGER NOT NULL DEFAULT 1,
-      reason           TEXT NOT NULL DEFAULT '',
-      candidate_text   TEXT NOT NULL DEFAULT '',
-      feedback_text    TEXT NOT NULL DEFAULT '',
-      created_at       TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS agent_memories (
-      id                    INTEGER PRIMARY KEY AUTOINCREMENT,
-      agent_id              TEXT NOT NULL,
-      run_id                TEXT,
-      kind                  TEXT NOT NULL,
-      content               TEXT NOT NULL,
-      importance            INTEGER NOT NULL DEFAULT 0,
-      confidence            REAL NOT NULL DEFAULT 0,
-      source_event_ids_json TEXT NOT NULL DEFAULT '[]',
-      status                TEXT NOT NULL DEFAULT 'candidate',
-      created_at            TEXT NOT NULL,
-      updated_at            TEXT NOT NULL,
-      expires_at            TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS agent_context_snapshots (
-      id            INTEGER PRIMARY KEY AUTOINCREMENT,
-      run_id        TEXT NOT NULL,
-      turn_id       TEXT,
-      phase         TEXT,
-      direction     TEXT NOT NULL,
-      messages_json TEXT NOT NULL,
-      chars         INTEGER NOT NULL DEFAULT 0,
-      created_at    TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS agent_state_checkpoints (
-      run_id      TEXT PRIMARY KEY,
-      state_json  TEXT NOT NULL,
-      updated_at  TEXT NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_agent_run_events_run_seq
-      ON agent_run_events (run_id, seq);
-    CREATE INDEX IF NOT EXISTS idx_agent_tool_calls_session
-      ON agent_tool_calls (session_id, round_no, id);
-    CREATE INDEX IF NOT EXISTS idx_agent_tool_events_call_seq
-      ON agent_tool_events (tool_call_id, seq);
-    CREATE INDEX IF NOT EXISTS idx_agent_memories_agent_status
-      ON agent_memories (agent_id, status, importance DESC);
+    CREATE INDEX IF NOT EXISTS idx_agent_exchanges_session_turn
+      ON agent_exchanges (session_id, turn_no, seq);
   `);
 
-  const missingEnds = db
-    .prepare(
-      `SELECT c.tool_call_id, c.run_id, c.tool_name, c.result_text,
-              c.status, c.ok, c.details_json, c.ended_at, c.started_at
-         FROM agent_tool_calls c
-        WHERE NOT EXISTS (
-          SELECT 1 FROM agent_tool_events e
-           WHERE e.tool_call_id = c.tool_call_id AND e.phase = 'end'
-        )`,
-    )
-    .all() as Record<string, unknown>[];
-  const nextSeq = db.prepare(
-    'SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM agent_tool_events WHERE tool_call_id = ?',
-  );
-  const insertEvent = db.prepare(
-    `INSERT INTO agent_tool_events
-       (tool_call_id, run_id, seq, phase, summary, result_excerpt,
-        status, ok, details_json, created_at)
-     VALUES (?, ?, ?, 'end', ?, ?, ?, ?, ?, ?)`,
-  );
-  for (const row of missingEnds) {
-    const toolCallId = String(row.tool_call_id);
-    const seq = Number((nextSeq.get(toolCallId) as { seq: number }).seq) || 1;
-    insertEvent.run(
-      toolCallId,
-      row.run_id === null || row.run_id === undefined ? null : String(row.run_id),
-      seq,
-      `完成 ${String(row.tool_name ?? '')}`.trim(),
-      String(row.result_text ?? '').slice(0, 4000),
-      String(row.status ?? 'ok'),
-      Number(row.ok ?? 1) === 1 ? 1 : 0,
-      String(row.details_json ?? '{}'),
-      String(row.ended_at ?? row.started_at ?? nowIso()),
-    );
-  }
+  migrateLegacyPrivateDb(db, agentId);
 
   dbCache.set(agentId, db);
   return db;
 }
 
-export function startAgentRun(input: {
+export function appendAgentExchange(input: {
   agentId: string;
-  runId: string;
-  processId?: string;
-  threadId?: string;
-  sessionId?: string;
-  roundId?: string;
-  metadata?: Record<string, unknown>;
-}): void {
-  const db = getAgentPrivateDb(input.agentId);
-  db.prepare(
-    `INSERT INTO agent_runs
-       (run_id, agent_id, process_id, thread_id, session_id, round_id,
-        status, started_at, metadata_json)
-     VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)
-     ON CONFLICT(run_id) DO NOTHING`,
-  ).run(
-    input.runId,
-    input.agentId,
-    input.processId ?? null,
-    input.threadId ?? null,
-    input.sessionId ?? null,
-    input.roundId ?? null,
-    nowIso(),
-    json(input.metadata ?? {}),
-  );
-}
-
-export function finishAgentRun(input: {
-  agentId: string;
-  runId: string;
-  status: 'done' | 'error' | 'stopped';
-  stopReason?: string | null;
-  finalReason?: string | null;
+  processId: string;
+  threadId: string;
+  sessionId: string;
+  turnNo: number;
+  request: unknown;
+  responseText?: string;
+  reasoning?: string;
+  toolCalls?: unknown[];
+  model?: string | null;
+  baseUrl?: string | null;
+  usage?: unknown;
+  status?: string;
   errorCode?: string | null;
   errorMsg?: string | null;
-}): void {
-  const db = getAgentPrivateDb(input.agentId);
-  db.prepare(
-    `UPDATE agent_runs
-        SET status = ?, stop_reason = ?, final_reason = ?,
-            error_code = ?, error_msg = ?, ended_at = ?
-      WHERE run_id = ?`,
-  ).run(
-    input.status,
-    input.stopReason ?? null,
-    input.finalReason ?? null,
-    input.errorCode ?? null,
-    input.errorMsg ?? null,
-    nowIso(),
-    input.runId,
-  );
-}
-
-export function appendAgentRunEvent(input: {
-  agentId: string;
-  runId: string;
-  turnId?: string | null;
-  seq: number;
-  kind: string;
-  payload?: Record<string, unknown>;
-}): void {
-  const db = getAgentPrivateDb(input.agentId);
-  db.prepare(
-    `INSERT INTO agent_run_events
-       (run_id, turn_id, seq, kind, payload_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT(run_id, seq) DO NOTHING`,
-  ).run(
-    input.runId,
-    input.turnId ?? null,
-    input.seq,
-    input.kind,
-    json(input.payload ?? {}),
-    nowIso(),
-  );
-}
-
-export function appendAgentToolCall(input: {
-  agentId: string;
-  agentName?: string | null;
-  toolCallId: string;
-  toolCallNo?: string | null;
-  runId?: string | null;
-  turnId?: string | null;
-  modelCallId?: string | null;
-  sessionId?: string | null;
-  roundId?: string | null;
-  roundNo?: number;
-  processId?: string | null;
-  threadId?: string | null;
-  toolName: string;
-  source?: string | null;
-  owner?: string | null;
-  toolId?: string | null;
-  capability?: string | null;
-  args?: Record<string, unknown>;
-  result?: string;
-  status?: string;
-  ok?: boolean;
-  code?: string | null;
-  evidence?: unknown[];
-  details?: Record<string, unknown>;
-  startedAt?: string | null;
-  endedAt?: string | null;
+  startedAt?: string;
+  endedAt?: string;
   durationMs?: number;
-  terminateVote?: boolean;
-}): void {
+}): { id: number; seq: number } {
   const db = getAgentPrivateDb(input.agentId);
-  db.prepare(
-    `INSERT INTO agent_tool_calls
-       (tool_call_id, tool_call_no, run_id, turn_id, model_call_id,
-        session_id, round_id, round_no, agent_id, agent_name, process_id, thread_id,
-        tool_name, source, owner, tool_id, capability,
-        args_json, result_text, status, ok, code,
-        evidence_json, details_json, started_at, ended_at, duration_ms, terminate_vote)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(tool_call_id) DO UPDATE SET
-       tool_call_no = excluded.tool_call_no,
-       run_id = excluded.run_id,
-       turn_id = excluded.turn_id,
-       model_call_id = excluded.model_call_id,
-       session_id = excluded.session_id,
-       round_id = excluded.round_id,
-       round_no = excluded.round_no,
-       process_id = excluded.process_id,
-       thread_id = excluded.thread_id,
-       tool_name = excluded.tool_name,
-       source = excluded.source,
-       owner = excluded.owner,
-       tool_id = excluded.tool_id,
-       capability = excluded.capability,
-       args_json = excluded.args_json,
-       result_text = excluded.result_text,
-       status = excluded.status,
-       ok = excluded.ok,
-       code = excluded.code,
-       evidence_json = excluded.evidence_json,
-       details_json = excluded.details_json,
-       started_at = excluded.started_at,
-       ended_at = excluded.ended_at,
-       duration_ms = excluded.duration_ms,
-       terminate_vote = excluded.terminate_vote`,
-  ).run(
-    input.toolCallId,
-    input.toolCallNo ?? null,
-    input.runId ?? null,
-    input.turnId ?? null,
-    input.modelCallId ?? null,
-    input.sessionId ?? null,
-    input.roundId ?? null,
-    input.roundNo ?? 0,
-    input.agentId,
-    input.agentName ?? null,
-    input.processId ?? null,
-    input.threadId ?? null,
-    input.toolName,
-    input.source ?? null,
-    input.owner ?? null,
-    input.toolId ?? null,
-    input.capability ?? null,
-    json(input.args ?? {}, '{}'),
-    input.result ?? '',
-    input.status ?? 'ok',
-    input.ok === false ? 0 : 1,
-    input.code ?? null,
-    json(input.evidence ?? [], '[]'),
-    json(input.details ?? {}, '{}'),
-    input.startedAt ?? null,
-    input.endedAt ?? null,
-    input.durationMs ?? 0,
-    input.terminateVote ? 1 : 0,
-  );
+  const seqRow = db
+    .prepare(
+      `SELECT COALESCE(MAX(seq), 0) + 1 AS seq
+         FROM agent_exchanges
+        WHERE process_id = ? AND thread_id = ? AND agent_id = ? AND session_id = ?`,
+    )
+    .get(input.processId, input.threadId, input.agentId, input.sessionId) as { seq: number };
+  const seq = Number(seqRow.seq) || 1;
+  const startedAt = input.startedAt ?? nowIso();
+  const endedAt = input.endedAt ?? nowIso();
+  const result = db
+    .prepare(
+      `INSERT INTO agent_exchanges
+         (process_id, thread_id, agent_id, session_id, turn_no, seq,
+          request_json, response_text, reasoning, tool_calls_json,
+          model, base_url, usage_json, status, error_code, error_msg,
+          started_at, ended_at, duration_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      input.processId,
+      input.threadId,
+      input.agentId,
+      input.sessionId,
+      input.turnNo,
+      seq,
+      json(input.request),
+      input.responseText ?? '',
+      input.reasoning ?? '',
+      json(input.toolCalls ?? [], '[]'),
+      input.model ?? null,
+      input.baseUrl ?? null,
+      json(input.usage ?? {}),
+      input.status ?? 'ok',
+      input.errorCode ?? null,
+      input.errorMsg ?? null,
+      startedAt,
+      endedAt,
+      input.durationMs ?? Math.max(0, Date.parse(endedAt) - Date.parse(startedAt)),
+    );
+  return { id: Number(result.lastInsertRowid), seq };
 }
 
-export function appendAgentToolEvent(input: {
+export function updateAgentExchangeToolCalls(input: {
   agentId: string;
-  toolCallId: string;
-  runId?: string | null;
-  phase: string;
-  summary?: string;
-  resultExcerpt?: string;
-  status?: string;
-  ok?: boolean;
-  details?: Record<string, unknown>;
-}): number {
+  exchangeId: number;
+  results: {
+    toolCallId: string;
+    result?: string;
+    status?: string;
+    ok?: boolean;
+    code?: string | null;
+    evidence?: unknown[];
+    details?: Record<string, unknown>;
+    durationMs?: number;
+    startedAt?: string;
+    endedAt?: string;
+  }[];
+}): void {
+  if (input.results.length === 0) return;
   const db = getAgentPrivateDb(input.agentId);
   const row = db
-    .prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM agent_tool_events WHERE tool_call_id = ?')
-    .get(input.toolCallId) as { seq: number };
-  const seq = Number(row.seq) || 1;
-  db.prepare(
-    `INSERT INTO agent_tool_events
-       (tool_call_id, run_id, seq, phase, summary, result_excerpt,
-        status, ok, details_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(tool_call_id, seq) DO NOTHING`,
-  ).run(
-    input.toolCallId,
-    input.runId ?? null,
-    seq,
-    input.phase,
-    input.summary ?? '',
-    input.resultExcerpt ?? '',
-    input.status ?? 'ok',
-    input.ok === false ? 0 : 1,
-    json(input.details ?? {}),
-    nowIso(),
-  );
-  return seq;
-}
+    .prepare('SELECT tool_calls_json FROM agent_exchanges WHERE id = ?')
+    .get(input.exchangeId) as { tool_calls_json: string } | undefined;
+  if (!row) return;
 
-export function appendAgentMessageReasoning(input: {
-  agentId: string;
-  messageId: number;
-  sessionId?: string | null;
-  roundId?: string | null;
-  reasoning: string;
-  createdAt?: string;
-}): void {
-  if (!input.reasoning) return;
-  const db = getAgentPrivateDb(input.agentId);
-  const now = input.createdAt ?? nowIso();
-  db.prepare(
-    `INSERT INTO agent_message_reasoning
-       (message_id, session_id, round_id, agent_id, reasoning, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(message_id) DO UPDATE SET
-       session_id = excluded.session_id,
-       round_id = excluded.round_id,
-       reasoning = excluded.reasoning,
-       updated_at = excluded.updated_at`,
-  ).run(
-    input.messageId,
-    input.sessionId ?? null,
-    input.roundId ?? null,
-    input.agentId,
-    input.reasoning,
-    now,
-    nowIso(),
+  const calls = parseJson(row.tool_calls_json, []) as Record<string, unknown>[];
+  const byId = new Map(calls.map((call) => [String(call.toolCallId ?? call.id ?? ''), call]));
+
+  for (const result of input.results) {
+    const call = byId.get(result.toolCallId);
+    if (!call) continue;
+    call.result = result.result ?? '';
+    call.status = result.status ?? 'ok';
+    call.ok = result.ok !== false;
+    call.code = result.code ?? null;
+    call.evidence = result.evidence ?? [];
+    call.details = {
+      ...((call.details as Record<string, unknown> | undefined) ?? {}),
+      ...(result.details ?? {}),
+    };
+    call.durationMs = result.durationMs ?? 0;
+    call.startedAt = result.startedAt ?? call.startedAt;
+    call.endedAt = result.endedAt ?? call.endedAt;
+  }
+
+  db.prepare('UPDATE agent_exchanges SET tool_calls_json = ? WHERE id = ?').run(
+    json(calls, '[]'),
+    input.exchangeId,
   );
 }
 
-export function listAgentMessageReasoning(input: {
+export function listAgentExchanges(input: {
   agentId: string;
   sessionId?: string;
-  messageIds?: number[];
-}): Map<number, string> {
+}): Record<string, unknown>[] {
   const db = getAgentPrivateDb(input.agentId);
-  const conditions: string[] = [];
-  const args: (string | number)[] = [];
   if (input.sessionId) {
-    conditions.push('session_id = ?');
-    args.push(input.sessionId);
+    return db
+      .prepare('SELECT * FROM agent_exchanges WHERE session_id = ? ORDER BY seq ASC')
+      .all(input.sessionId) as Record<string, unknown>[];
   }
-  if (input.messageIds && input.messageIds.length > 0) {
-    conditions.push(`message_id IN (${input.messageIds.map(() => '?').join(', ')})`);
-    args.push(...input.messageIds);
-  }
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-  const rows = db
-    .prepare(`SELECT message_id, reasoning FROM agent_message_reasoning ${where}`)
-    .all(...args) as { message_id: number; reasoning: string }[];
-  return new Map(rows.map((row) => [Number(row.message_id), String(row.reasoning ?? '')]));
-}
-
-export function appendAgentReflection(input: {
-  agentId: string;
-  runId: string;
-  turnId?: string | null;
-  complete: boolean;
-  reason: string;
-  candidateText?: string;
-  feedbackText?: string;
-}): void {
-  const db = getAgentPrivateDb(input.agentId);
-  db.prepare(
-    `INSERT INTO agent_reflections
-       (run_id, turn_id, complete, reason, candidate_text, feedback_text, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    input.runId,
-    input.turnId ?? null,
-    input.complete ? 1 : 0,
-    input.reason,
-    input.candidateText ?? '',
-    input.feedbackText ?? '',
-    nowIso(),
-  );
+  return db
+    .prepare('SELECT * FROM agent_exchanges ORDER BY started_at ASC, id ASC')
+    .all() as Record<string, unknown>[];
 }
 
 export function listPrivateToolCalls(input: {
@@ -533,11 +426,35 @@ export function listPrivateToolCalls(input: {
   sessionId: string;
 }): Record<string, unknown>[] {
   const db = getAgentPrivateDb(input.agentId);
-  return db
-    .prepare(
-      `SELECT * FROM agent_tool_calls
-        WHERE session_id = ?
-        ORDER BY round_no ASC, id ASC`,
-    )
+  const rows = db
+    .prepare('SELECT * FROM agent_exchanges WHERE session_id = ? ORDER BY seq ASC')
     .all(input.sessionId) as Record<string, unknown>[];
+  const out: Record<string, unknown>[] = [];
+
+  for (const row of rows) {
+    const calls = parseJson(row.tool_calls_json, []) as Record<string, unknown>[];
+    for (const [index, call] of calls.entries()) {
+      const details = (call.details ?? {}) as Record<string, unknown>;
+      out.push({
+        id: Number(row.id) * 1000 + index,
+        tool_call_id: String(call.toolCallId ?? call.id ?? ''),
+        tool_name: String(call.name ?? ''),
+        result_text: String(call.result ?? ''),
+        status: String(call.status ?? 'ok'),
+        ok: call.ok === false ? 0 : 1,
+        code: call.code ?? null,
+        evidence_json: json(call.evidence ?? [], '[]'),
+        details_json: json({ ...details, toolCallId: call.toolCallId }, '{}'),
+        duration_ms: Number(call.durationMs ?? 0),
+        started_at: String(call.startedAt ?? row.started_at ?? ''),
+        ended_at: String(call.endedAt ?? row.ended_at ?? ''),
+        session_id: String(row.session_id ?? ''),
+        agent_id: String(row.agent_id ?? ''),
+        agent_name: String(row.agent_name ?? ''),
+        round_no: Number(details.roundNo ?? 0),
+      });
+    }
+  }
+
+  return out;
 }

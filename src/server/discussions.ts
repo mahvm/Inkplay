@@ -7,9 +7,7 @@ import {
 } from './db-writer.ts';
 import { decodeTextFile } from './chat-files.ts';
 import {
-  appendAgentMessageReasoning,
-  appendAgentToolCall,
-  listAgentMessageReasoning,
+  listAgentExchanges,
   listPrivateToolCalls,
 } from './agent-private-db.ts';
 import {
@@ -162,95 +160,6 @@ export interface DiscussionMention {
 }
 
 let ensured = false;
-
-function migrateMessageReasoningToPrivateDbs(): void {
-  const db = getDb();
-  const columns = db.prepare('PRAGMA table_info(discussion_messages)').all() as { name: string }[];
-  if (!columns.some((column) => column.name === 'reasoning')) return;
-
-  const rows = db
-    .prepare(
-      `SELECT id, session_id, round_id, agent_id, reasoning, created_at
-         FROM discussion_messages
-        WHERE reasoning IS NOT NULL AND reasoning <> ''`,
-    )
-    .all() as Record<string, unknown>[];
-
-  for (const row of rows) {
-    const agentId = row.agent_id === null || row.agent_id === undefined ? '' : String(row.agent_id);
-    const reasoning = String(row.reasoning ?? '');
-    if (!/^[0-9a-f]{16}$/.test(agentId) || !reasoning) continue;
-    appendAgentMessageReasoning({
-      agentId,
-      messageId: Number(row.id),
-      sessionId: row.session_id === null || row.session_id === undefined ? null : String(row.session_id),
-      roundId: row.round_id === null || row.round_id === undefined ? null : String(row.round_id),
-      reasoning,
-      createdAt: String(row.created_at ?? ''),
-    });
-  }
-
-  db.exec('ALTER TABLE discussion_messages DROP COLUMN reasoning');
-}
-
-function migrateLegacyToolCallsToPrivateDbs(): void {
-  const db = getDb();
-  const exists = db
-    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'discussion_tool_calls'")
-    .get();
-  if (!exists) return;
-
-  const rows = db.prepare('SELECT * FROM discussion_tool_calls ORDER BY id ASC').all() as Record<string, unknown>[];
-  for (const row of rows) {
-    const agentId = row.agent_id === null || row.agent_id === undefined ? '' : String(row.agent_id);
-    if (!/^[0-9a-f]{16}$/.test(agentId)) continue;
-    const details = parseJsonRecord(row.detail_json, {});
-    const evidence = parseJsonArray(row.evidence_json);
-    const toolCallId = String(details.toolCallId ?? `db:${String(row.id)}`);
-
-    appendAgentToolCall({
-      agentId,
-      agentName: String(row.agent_name ?? ''),
-      toolCallId,
-      toolCallNo:
-        typeof details.toolCallNo === 'string'
-          ? details.toolCallNo
-          : String(details.toolCallNo ?? toolCallId),
-      sessionId: String(row.session_id ?? ''),
-      roundId: row.round_id === null || row.round_id === undefined ? null : String(row.round_id),
-      roundNo: Number(row.round_no ?? 0),
-      toolName: String(row.tool_name ?? ''),
-      source: typeof details.source === 'string' ? details.source : null,
-      owner: typeof details.owner === 'string' ? details.owner : null,
-      toolId: typeof details.toolId === 'string' ? details.toolId : null,
-      capability: typeof details.capability === 'string' ? details.capability : null,
-      args:
-        typeof details.args === 'object' && details.args !== null
-          ? details.args as Record<string, unknown>
-          : {},
-      result: String(row.result ?? ''),
-      status: String(row.status ?? 'ok'),
-      ok: Number(row.ok ?? 1) === 1,
-      code: row.code === null || row.code === undefined ? null : String(row.code),
-      evidence,
-      details,
-      startedAt: String(row.created_at ?? ''),
-      endedAt: String(row.created_at ?? ''),
-      durationMs: Number(row.duration_ms ?? 0),
-    });
-  }
-
-  db.exec(`
-    UPDATE discussion_message_activities
-       SET agent_id = COALESCE(
-         agent_id,
-         (SELECT agent_id FROM discussion_tool_calls
-           WHERE discussion_tool_calls.id = discussion_message_activities.tool_call_db_id)
-       )
-     WHERE kind = 'tool' AND agent_id IS NULL;
-  `);
-  db.exec('DROP TABLE discussion_tool_calls');
-}
 
 function migrateLegacyAiSettings(): void {
   const db = getDb();
@@ -547,8 +456,6 @@ export function ensureDiscussionTables(): void {
      WHERE role = 'agent' AND round_id IS NOT NULL AND agent_id IS NOT NULL
   `);
 
-  migrateMessageReasoningToPrivateDbs();
-  migrateLegacyToolCallsToPrivateDbs();
   migrateLegacyAiSettings();
 
   ensured = true;
@@ -1050,18 +957,28 @@ export async function listMessages(sessionId: string): Promise<DiscussionMessage
     .all(sessionId) as Record<string, unknown>[];
   const messages = rows.map(toMessage);
 
-  const idsByAgent = new Map<string, number[]>();
+  const agentIds = new Set<string>();
   for (const message of messages) {
-    if (!message.agentId || !/^[0-9a-f]{16}$/.test(message.agentId)) continue;
-    const ids = idsByAgent.get(message.agentId) ?? [];
-    ids.push(message.id);
-    idsByAgent.set(message.agentId, ids);
+    if (message.agentId && /^[0-9a-f]{16}$/.test(message.agentId)) agentIds.add(message.agentId);
   }
 
-  for (const [agentId, ids] of idsByAgent) {
-    const reasons = listAgentMessageReasoning({ agentId, sessionId, messageIds: ids });
-    for (const message of messages) {
-      if (message.agentId === agentId) message.reasoning = reasons.get(message.id) ?? null;
+  for (const agentId of agentIds) {
+    const exchanges = listAgentExchanges({ agentId, sessionId });
+    const agentMessages = messages.filter((message) => message.agentId === agentId);
+
+    for (let index = 0; index < agentMessages.length; index += 1) {
+      const message = agentMessages[index];
+      const from = Date.parse(message.createdAt) || 0;
+      const next = agentMessages[index + 1];
+      const to = next ? Date.parse(next.createdAt) || Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER;
+      const parts = exchanges
+        .filter((exchange) => {
+          const at = Date.parse(String(exchange.started_at ?? '')) || 0;
+          return at >= from && at < to;
+        })
+        .map((exchange) => String(exchange.reasoning ?? ''))
+        .filter(Boolean);
+      message.reasoning = parts.length > 0 ? parts.join('\n') : null;
     }
   }
 
@@ -1214,11 +1131,48 @@ export async function listToolCalls(sessionId: string): Promise<DiscussionToolCa
     if (/^[0-9a-f]{16}$/.test(row.agentId)) ids.add(row.agentId);
   }
 
+  const agentNames = new Map(
+    (db.prepare('SELECT id, name FROM agent_setting').all() as { id: string; name: string }[]).map(
+      (row) => [String(row.id), String(row.name)],
+    ),
+  );
+  const roundNos = new Map(
+    (db
+      .prepare('SELECT id, round_no FROM discussion_rounds WHERE session_id = ?')
+      .all(sessionId) as { id: string; round_no: number }[]).map((row) => [
+      String(row.id),
+      Number(row.round_no),
+    ]),
+  );
+  const roundByTool = new Map(
+    (db
+      .prepare(
+        `SELECT tool_call_id, round_id
+           FROM discussion_message_activities
+          WHERE session_id = ? AND kind = 'tool' AND tool_call_id IS NOT NULL`,
+      )
+      .all(sessionId) as { tool_call_id: string; round_id: string }[]).map((row) => [
+      String(row.tool_call_id),
+      String(row.round_id),
+    ]),
+  );
+
   const rows: DiscussionToolCall[] = [];
   for (const agentId of ids) {
     rows.push(
       ...listPrivateToolCalls({ agentId, sessionId }).map(toPrivateToolCall),
     );
+  }
+
+  for (const row of rows) {
+    const roundId = roundByTool.get(String(row.details.toolCallId ?? ''));
+    if (roundId) {
+      row.roundId = roundId;
+      row.roundNo = roundNos.get(roundId) ?? row.roundNo;
+    }
+    if (!row.agentName || row.agentName === '未知成员') {
+      row.agentName = row.agentId ? agentNames.get(row.agentId) ?? '未知成员' : '未知成员';
+    }
   }
 
   return rows.sort((a, b) => a.roundNo - b.roundNo || a.id - b.id);

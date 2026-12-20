@@ -1,5 +1,4 @@
 import { agentDirectory, agentHistoryPath, agentManifestPath } from './agent-files.ts';
-import { appendAgentMessageReasoning } from './agent-private-db.ts';
 import { discussionProcessPool } from './process-pool.ts';
 import type { DiscussionWorkerJob } from './discussion-worker.ts';
 import {
@@ -436,19 +435,6 @@ async function runDiscussionRoundStreamLocked(
   let localToolCallId = -1;
   const startingByJob = new Map<string, Promise<number | undefined>>();
 
-  function saveReasoning(jobId: string, messageId: number): void {
-    const agentId = memberByJob.get(jobId)?.agent.id;
-    const reasoning = reasoningByJob.get(jobId) ?? '';
-    if (!agentId || !reasoning || !/^[0-9a-f]{16}$/.test(agentId)) return;
-    appendAgentMessageReasoning({
-      agentId,
-      messageId,
-      sessionId,
-      roundId: context.roundId,
-      reasoning,
-    });
-  }
-
   async function appendTextActivity(jobId: string, text: string): Promise<void> {
     const clean = text.trim();
     if (!clean) return;
@@ -557,7 +543,6 @@ async function runDiscussionRoundStreamLocked(
 
     await flushPendingText(jobId);
 
-    saveReasoning(jobId, messageId);
     await updateMessage(messageId, {
       content,
       mentions,
@@ -601,7 +586,6 @@ async function runDiscussionRoundStreamLocked(
 
     if (messageId !== undefined) {
       const content = aborted ? '已停止' : anomaly ? errorText : `调用失败：${errorText}`;
-      saveReasoning(jobId, messageId);
       await updateMessage(messageId, {
         content,
         status: aborted ? 'stopped' : 'error',
