@@ -11,7 +11,6 @@ import {
   createRound,
   deleteMessage,
   findAgentMessage,
-  findRoundId,
   getDiscussion,
   insertMention,
   listAgentFileRefs,
@@ -133,7 +132,6 @@ function formatHistory(messages: DiscussionMessage[], members: DiscussionMember[
 
 interface RoundContext {
   sessionId: string;
-  roundId: string;
   roundNo: number;
   members: DiscussionMember[];
   byId: Map<string, DiscussionMember>;
@@ -158,7 +156,7 @@ async function prepareRound(
 
   const byId = new Map(members.map((member) => [member.agent.id, member]));
   const roundNo = session.turnNo + 1;
-  const roundId = await createRound({ sessionId, roundNo, userContent });
+  await createRound({ sessionId, roundNo, userContent });
 
   emit({ type: 'round', roundNo });
 
@@ -182,7 +180,7 @@ async function prepareRound(
 
     await insertMention({
       sessionId,
-      roundId,
+      turnNo: roundNo,
       fromMessageId: null,
       fromAgentId: null,
       toAgentId: agentId,
@@ -206,7 +204,7 @@ async function prepareRound(
 
   await appendMessage({
     sessionId,
-    roundId,
+    turnNo: roundNo,
     agentId: null,
     role: 'user',
     content: userContent,
@@ -272,7 +270,6 @@ async function prepareRound(
 
   return {
     sessionId,
-    roundId,
     roundNo,
     members,
     byId,
@@ -342,10 +339,9 @@ async function buildWorkerJob(
   return {
     owner: {
       sessionId: context.sessionId,
-      roundId: context.roundId,
       roundNo: context.roundNo,
       agentId: member.agent.id,
-      generation: `${context.roundId}:${member.agent.id}`,
+      generation: `${context.sessionId}:${context.roundNo}:${member.agent.id}`,
     },
     settings,
     agent: {
@@ -409,10 +405,7 @@ export async function stopDiscussionAgent(
   const session = await getDiscussion(sessionId);
   if (!session || session.turnNo <= 0) return false;
 
-  const roundId = await findRoundId(sessionId, session.turnNo);
-  if (!roundId) return false;
-
-  const jobId = `${roundId}:${agentId}`;
+  const jobId = `${sessionId}:${session.turnNo}:${agentId}`;
   return discussionProcessPool.abortJob(jobId);
 }
 
@@ -473,7 +466,7 @@ async function runDiscussionRoundStreamLocked(
     const seq = (activitySeqByJob.get(jobId) ?? 0) + 1;
     const activity = await appendMessageActivity({
       sessionId,
-      roundId: context.roundId,
+      turnNo: context.roundNo,
       messageId,
       seq,
       kind: 'text',
@@ -505,7 +498,7 @@ async function runDiscussionRoundStreamLocked(
       try {
         messageId = await appendMessage({
           sessionId,
-          roundId: context.roundId,
+          turnNo: context.roundNo,
           agentId: member.agent.id,
           role: 'agent',
           content: '',
@@ -513,7 +506,7 @@ async function runDiscussionRoundStreamLocked(
         });
       } catch {
         // 数据库唯一索引兜底：如果已有占位，直接复用
-        const found = await findAgentMessage(context.roundId, member.agent.id);
+        const found = await findAgentMessage(sessionId, context.roundNo, member.agent.id);
         if (found === undefined) throw new Error('无法创建消息占位');
         messageId = found;
       }
@@ -539,7 +532,7 @@ async function runDiscussionRoundStreamLocked(
   }
 
   for (const [ordinal, member] of context.speakers.entries()) {
-    const jobId = `${context.roundId}:${member.agent.id}`;
+    const jobId = `${sessionId}:${context.roundNo}:${member.agent.id}`;
     memberByJob.set(jobId, member);
 
     jobs.push({
@@ -605,7 +598,7 @@ async function runDiscussionRoundStreamLocked(
 
       await insertMention({
         sessionId,
-        roundId: context.roundId,
+        turnNo: context.roundNo,
         fromMessageId: messageId,
         fromAgentId: member.agent.id,
         toAgentId: targetId,
@@ -794,7 +787,6 @@ async function runDiscussionRoundStreamLocked(
           const record = {
             id: localToolCallId--,
             sessionId,
-            roundId: context.roundId,
             roundNo: context.roundNo,
             agentId: member?.agent.id ?? null,
             agentName: name,
@@ -817,7 +809,7 @@ async function runDiscussionRoundStreamLocked(
               const seq = (activitySeqByJob.get(jobId) ?? 0) + 1;
               const activity = await appendMessageActivity({
                 sessionId,
-                roundId: context.roundId,
+                turnNo: context.roundNo,
                 messageId,
                 seq,
                 kind: 'tool',

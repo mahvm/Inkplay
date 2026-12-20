@@ -31,7 +31,7 @@ export interface AgentHistoryEvent {
   key: string;
   messageId: number;
   sessionId: string;
-  roundId: string | null;
+  turnNo: number | null;
   role: string;
   agentId: string | null;
   agentName: string;

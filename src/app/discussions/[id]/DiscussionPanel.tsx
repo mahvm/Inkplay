@@ -455,7 +455,7 @@ export function DiscussionPanel({
     addLocalMessage({
       id: nextLocalId(),
       sessionId,
-      roundId: null,
+      turnNo: null,
       agentId: null,
       agentName: null,
       role: 'user',
@@ -524,7 +524,7 @@ export function DiscussionPanel({
             addLocalMessage({
               id: nextLocalId(),
               sessionId,
-              roundId: null,
+              turnNo: null,
               agentId: null,
               agentName: null,
               role: 'system',
@@ -540,7 +540,7 @@ export function DiscussionPanel({
             addLocalMessage({
               id: Number(event.messageId),
               sessionId,
-              roundId: null,
+              turnNo: null,
               agentId: String(event.agentId ?? ''),
               agentName: String(event.agentName ?? ''),
               role: 'agent',
@@ -622,7 +622,6 @@ export function DiscussionPanel({
               {
                 id: Number(event.id ?? Date.now()),
                 sessionId,
-                roundId: null,
                 roundNo: Number(event.roundNo ?? 0),
                 agentId: event.agentId === null ? null : String(event.agentId ?? ''),
                 agentName: String(event.agentName ?? '某成员'),

@@ -61,7 +61,6 @@ export interface DiscussionSearchConfig {
 
 export interface DiscussionWorkerOwner {
   sessionId: string;
-  roundId: string;
   roundNo: number;
   agentId: string;
   generation: string;
@@ -426,7 +425,6 @@ interface SlotState {
   jobId: string;
   exchangeId: number;
   sessionId: string;
-  roundId: string;
   roundNo: number;
   agentId: string;
   agentName: string;
@@ -2765,7 +2763,6 @@ process.on('message', (message: unknown) => {
       jobId: input.job.jobId,
       exchangeId: 0,
       sessionId: input.job.owner?.sessionId ?? '',
-      roundId: input.job.owner?.roundId ?? '',
       roundNo: input.job.owner?.roundNo ?? 0,
       agentId: input.job.agent.id,
       agentName: input.job.agent.name,
