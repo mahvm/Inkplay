@@ -7,6 +7,7 @@ import {
 } from './db-writer.ts';
 import { decodeTextFile } from './chat-files.ts';
 import {
+  getAgentPrivateDb,
   listAgentExchanges,
   listPrivateToolCalls,
 } from './agent-private-db.ts';
@@ -218,6 +219,48 @@ function migrateLegacyAiSettings(): void {
     }
 
     db.exec('DROP TABLE ai_settings');
+  }
+}
+
+function migratePrivateExchangeTurnNos(): void {
+  const db = getDb();
+  const rounds = db
+    .prepare(
+      `SELECT id, session_id, round_no, created_at
+         FROM discussion_rounds
+        ORDER BY created_at ASC`,
+    )
+    .all() as { id: string; session_id: string; round_no: number; created_at: string }[];
+  if (rounds.length === 0) return;
+
+  const agents = db.prepare('SELECT id FROM agent_setting').all() as { id: string }[];
+  for (const agent of agents) {
+    const agentId = String(agent.id);
+    if (!/^[0-9a-f]{16}$/.test(agentId)) continue;
+    const privateDb = getAgentPrivateDb(agentId);
+    const exchanges = privateDb
+      .prepare('SELECT id, session_id, started_at, turn_no FROM agent_exchanges')
+      .all() as { id: number; session_id: string; started_at: string; turn_no: number }[];
+    const update = privateDb.prepare('UPDATE agent_exchanges SET turn_no = ? WHERE id = ?');
+
+    for (const exchange of exchanges) {
+      const startedAt = Date.parse(String(exchange.started_at ?? '')) || 0;
+      const candidates = rounds.filter((round) => {
+        if (round.session_id !== exchange.session_id) return false;
+        const from = Date.parse(round.created_at) || 0;
+        const next = rounds.find(
+          (item) =>
+            item.session_id === exchange.session_id &&
+            Date.parse(item.created_at) > from &&
+            Date.parse(item.created_at) <= Number.MAX_SAFE_INTEGER,
+        );
+        const to = next ? Date.parse(next.created_at) || Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER;
+        return startedAt >= from && startedAt < to;
+      });
+      const round = candidates.at(-1);
+      if (!round || Number(exchange.turn_no) === Number(round.round_no)) continue;
+      update.run(Number(round.round_no), Number(exchange.id));
+    }
   }
 }
 
@@ -457,6 +500,7 @@ export function ensureDiscussionTables(): void {
   `);
 
   migrateLegacyAiSettings();
+  migratePrivateExchangeTurnNos();
 
   ensured = true;
 }

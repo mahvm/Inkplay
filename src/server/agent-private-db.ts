@@ -157,27 +157,20 @@ function migrateLegacyPrivateDb(db: DatabaseSync, agentId: string): void {
 
     rows.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
 
-    const seqBySession = new Map<string, number>();
-    const exchangeIdByKey = new Map<string, number>();
     for (const row of rows) {
-      const seq = (seqBySession.get(row.sessionId) ?? 0) + 1;
-      seqBySession.set(row.sessionId, seq);
-      const created = db
-        .prepare(
-          `INSERT INTO agent_exchanges
-             (process_id, thread_id, agent_id, session_id, turn_no, seq,
-              request_json, response_text, reasoning, tool_calls_json,
-              model, base_url, usage_json, status, error_code, error_msg,
-              started_at, ended_at, duration_ms)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          row.processId,
-          row.threadId,
-          agentId,
-          row.sessionId,
-          row.turnNo,
-          seq,
+      db.prepare(
+        `INSERT INTO agent_exchanges
+           (process_id, thread_id, agent_id, session_id, turn_no,
+            request_json, response_text, reasoning, tool_calls_json,
+            model, base_url, usage_json, status, error_code, error_msg,
+            started_at, ended_at, duration_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        row.processId,
+        row.threadId,
+        agentId,
+        row.sessionId,
+        row.turnNo,
           json(row.requestJson),
           row.responseText,
           row.reasoning,
@@ -192,8 +185,6 @@ function migrateLegacyPrivateDb(db: DatabaseSync, agentId: string): void {
           row.endedAt,
           row.durationMs,
         );
-      const id = Number(created.lastInsertRowid);
-      exchangeIdByKey.set(`${row.sessionId}:${seq}`, id);
     }
 
     const orderedReasonings = [...reasonings].sort((a, b) =>
@@ -253,6 +244,57 @@ export function getAgentPrivateDb(agentId: string): DatabaseSync {
   const db = new DatabaseSync(path.join(dir, DB_FILE));
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA busy_timeout = 5000');
+
+  const exchangeColumns = db
+    .prepare('PRAGMA table_info(agent_exchanges)')
+    .all() as { name: string }[];
+  if (exchangeColumns.some((column) => column.name === 'seq')) {
+    db.exec(`
+      DROP INDEX IF EXISTS idx_agent_exchanges_session_turn;
+      CREATE TABLE agent_exchanges_new (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        process_id      TEXT NOT NULL,
+        thread_id       TEXT NOT NULL,
+        agent_id        TEXT NOT NULL,
+        session_id      TEXT NOT NULL,
+        turn_no         INTEGER NOT NULL,
+
+        request_json    TEXT NOT NULL,
+        response_text   TEXT NOT NULL DEFAULT '',
+        reasoning       TEXT NOT NULL DEFAULT '',
+        tool_calls_json TEXT NOT NULL DEFAULT '[]',
+
+        model           TEXT,
+        base_url        TEXT,
+        usage_json      TEXT NOT NULL DEFAULT '{}',
+
+        status          TEXT NOT NULL DEFAULT 'ok',
+        error_code      TEXT,
+        error_msg       TEXT,
+
+        started_at      TEXT NOT NULL,
+        ended_at        TEXT,
+        duration_ms     INTEGER NOT NULL DEFAULT 0
+      );
+
+      INSERT INTO agent_exchanges_new
+        (id, process_id, thread_id, agent_id, session_id, turn_no,
+         request_json, response_text, reasoning, tool_calls_json,
+         model, base_url, usage_json, status, error_code, error_msg,
+         started_at, ended_at, duration_ms)
+      SELECT
+        id, process_id, thread_id, agent_id, session_id, turn_no,
+        request_json, response_text, reasoning, tool_calls_json,
+        model, base_url, usage_json, status, error_code, error_msg,
+        started_at, ended_at, duration_ms
+      FROM agent_exchanges
+      ORDER BY id ASC;
+
+      DROP TABLE agent_exchanges;
+      ALTER TABLE agent_exchanges_new RENAME TO agent_exchanges;
+    `);
+  }
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS agent_exchanges (
       id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -261,7 +303,6 @@ export function getAgentPrivateDb(agentId: string): DatabaseSync {
       agent_id        TEXT NOT NULL,
       session_id      TEXT NOT NULL,
       turn_no         INTEGER NOT NULL,
-      seq             INTEGER NOT NULL,
 
       request_json    TEXT NOT NULL,
       response_text   TEXT NOT NULL DEFAULT '',
@@ -278,13 +319,11 @@ export function getAgentPrivateDb(agentId: string): DatabaseSync {
 
       started_at      TEXT NOT NULL,
       ended_at        TEXT,
-      duration_ms     INTEGER NOT NULL DEFAULT 0,
-
-      UNIQUE (process_id, thread_id, agent_id, session_id, seq)
+      duration_ms     INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE INDEX IF NOT EXISTS idx_agent_exchanges_session_turn
-      ON agent_exchanges (session_id, turn_no, seq);
+      ON agent_exchanges (session_id, turn_no, id);
   `);
 
   migrateLegacyPrivateDb(db, agentId);
@@ -312,26 +351,18 @@ export function appendAgentExchange(input: {
   startedAt?: string;
   endedAt?: string;
   durationMs?: number;
-}): { id: number; seq: number } {
+ }): { id: number } {
   const db = getAgentPrivateDb(input.agentId);
-  const seqRow = db
-    .prepare(
-      `SELECT COALESCE(MAX(seq), 0) + 1 AS seq
-         FROM agent_exchanges
-        WHERE process_id = ? AND thread_id = ? AND agent_id = ? AND session_id = ?`,
-    )
-    .get(input.processId, input.threadId, input.agentId, input.sessionId) as { seq: number };
-  const seq = Number(seqRow.seq) || 1;
   const startedAt = input.startedAt ?? nowIso();
   const endedAt = input.endedAt ?? nowIso();
   const result = db
     .prepare(
       `INSERT INTO agent_exchanges
-         (process_id, thread_id, agent_id, session_id, turn_no, seq,
+         (process_id, thread_id, agent_id, session_id, turn_no,
           request_json, response_text, reasoning, tool_calls_json,
           model, base_url, usage_json, status, error_code, error_msg,
           started_at, ended_at, duration_ms)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       input.processId,
@@ -339,7 +370,6 @@ export function appendAgentExchange(input: {
       input.agentId,
       input.sessionId,
       input.turnNo,
-      seq,
       json(input.request),
       input.responseText ?? '',
       input.reasoning ?? '',
@@ -354,7 +384,7 @@ export function appendAgentExchange(input: {
       endedAt,
       input.durationMs ?? Math.max(0, Date.parse(endedAt) - Date.parse(startedAt)),
     );
-  return { id: Number(result.lastInsertRowid), seq };
+  return { id: Number(result.lastInsertRowid) };
 }
 
 export function updateAgentExchangeToolCalls(input: {
@@ -413,7 +443,7 @@ export function listAgentExchanges(input: {
   const db = getAgentPrivateDb(input.agentId);
   if (input.sessionId) {
     return db
-      .prepare('SELECT * FROM agent_exchanges WHERE session_id = ? ORDER BY seq ASC')
+      .prepare('SELECT * FROM agent_exchanges WHERE session_id = ? ORDER BY id ASC')
       .all(input.sessionId) as Record<string, unknown>[];
   }
   return db
@@ -427,7 +457,7 @@ export function listPrivateToolCalls(input: {
 }): Record<string, unknown>[] {
   const db = getAgentPrivateDb(input.agentId);
   const rows = db
-    .prepare('SELECT * FROM agent_exchanges WHERE session_id = ? ORDER BY seq ASC')
+    .prepare('SELECT * FROM agent_exchanges WHERE session_id = ? ORDER BY id ASC')
     .all(input.sessionId) as Record<string, unknown>[];
   const out: Record<string, unknown>[] = [];
 

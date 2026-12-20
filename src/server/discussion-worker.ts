@@ -1506,7 +1506,6 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       truncated?: boolean;
       incomplete?: boolean;
     };
-    turnNo: number;
     startedAt: number;
     status?: string;
     errorCode?: string | null;
@@ -1544,7 +1543,7 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       processId: slot.processId,
       threadId: input.meta.threadId,
       sessionId: slot.sessionId,
-      turnNo: input.turnNo,
+      turnNo: slot.roundNo,
       request: input.turns,
       responseText: input.result.text || '',
       reasoning: input.result.reasoning || '',
@@ -1694,7 +1693,6 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       meta,
       turns: callTurns,
       result,
-      turnNo: turnIndex,
       startedAt: streamStartedAt,
     });
 
@@ -2331,7 +2329,6 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       meta,
       turns,
       result,
-      turnNo: state.turnIndex + 1,
       startedAt: streamStartedAt,
     });
 
