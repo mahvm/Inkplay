@@ -68,8 +68,39 @@ export interface DiscussionSession {
   updatedAt: string;
 }
 
+export type DiscussionMemberRunStatus =
+  | 'idle'
+  | 'queued'
+  | 'running'
+  | 'done'
+  | 'stopped'
+  | 'error';
+
+export type DiscussionMemberStateEventType =
+  | 'status'
+  | 'muted'
+  | 'mentioned_by'
+  | 'mentions';
+
 export interface DiscussionMember {
   agent: DiscussionAgent;
+  muted: boolean;
+  runStatus: DiscussionMemberRunStatus;
+  mentionedByUser: boolean;
+  mentionedByAgentIds: string[];
+  mentionsAgentIds: string[];
+  stateUpdatedAt: string | null;
+}
+
+export interface DiscussionMemberState {
+  agentId: string;
+  turnNo: number;
+  status: DiscussionMemberRunStatus | null;
+  muted: boolean;
+  mentionedByUser: boolean;
+  mentionedByAgentIds: string[];
+  mentionsAgentIds: string[];
+  updatedAt: string;
 }
 
 export type DiscussionRole = 'user' | 'agent' | 'system';
@@ -360,6 +391,25 @@ export function ensureDiscussionTables(): void {
       agent_id   TEXT NOT NULL REFERENCES agent_setting(id) ON DELETE CASCADE,
       PRIMARY KEY (session_id, agent_id)
     );
+
+    CREATE TABLE IF NOT EXISTS discussion_member_state_events (
+      id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id            TEXT NOT NULL REFERENCES discussion_sessions(id) ON DELETE CASCADE,
+      agent_id              TEXT NOT NULL REFERENCES agent_setting(id) ON DELETE CASCADE,
+      turn_no               INTEGER NOT NULL,
+      event_type            TEXT NOT NULL
+                            CHECK (event_type IN ('status', 'muted', 'mentioned_by', 'mentions')),
+      status                TEXT,
+      muted                 INTEGER,
+      from_user             INTEGER NOT NULL DEFAULT 0,
+      from_agent_ids_json   TEXT NOT NULL DEFAULT '[]',
+      to_agent_ids_json     TEXT NOT NULL DEFAULT '[]',
+      created_at            TEXT NOT NULL,
+      updated_at            TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_member_state_events_session_agent
+      ON discussion_member_state_events (session_id, agent_id, id);
 
     CREATE TABLE IF NOT EXISTS discussion_rounds (
       id         TEXT PRIMARY KEY CHECK (length(id) = 16),
@@ -977,7 +1027,164 @@ export async function listMembers(sessionId: string): Promise<DiscussionMember[]
     )
     .all(sessionId) as Record<string, unknown>[];
 
-  return rows.map((row) => ({ agent: toAgent(row) }));
+  const states = await listMemberStates(sessionId);
+  const stateByAgent = new Map(states.map((state) => [state.agentId, state]));
+
+  return rows.map((row) => {
+    const agent = toAgent(row);
+    const state = stateByAgent.get(agent.id);
+    return {
+      agent,
+      muted: state?.muted ?? false,
+      runStatus: state?.status ?? 'idle',
+      mentionedByUser: state?.mentionedByUser ?? false,
+      mentionedByAgentIds: state?.mentionedByAgentIds ?? [],
+      mentionsAgentIds: state?.mentionsAgentIds ?? [],
+      stateUpdatedAt: state?.updatedAt ?? null,
+    };
+  });
+}
+
+export async function appendMemberStateEvent(input: {
+  sessionId: string;
+  agentId: string;
+  turnNo: number;
+  eventType: DiscussionMemberStateEventType;
+  status?: DiscussionMemberRunStatus | null;
+  muted?: boolean | null;
+  fromUser?: boolean;
+  fromAgentIds?: string[];
+  toAgentIds?: string[];
+}): Promise<number> {
+  ensureDiscussionTables();
+  const now = nowIso();
+  return writeSqlInsert(
+    `INSERT INTO discussion_member_state_events
+       (session_id, agent_id, turn_no, event_type, status, muted,
+        from_user, from_agent_ids_json, to_agent_ids_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      input.sessionId,
+      input.agentId,
+      input.turnNo,
+      input.eventType,
+      input.status ?? null,
+      input.muted === undefined || input.muted === null ? null : input.muted ? 1 : 0,
+      input.fromUser ? 1 : 0,
+      JSON.stringify(input.fromAgentIds ?? []),
+      JSON.stringify(input.toAgentIds ?? []),
+      now,
+      now,
+    ],
+  );
+}
+
+export async function listMemberStates(sessionId: string): Promise<DiscussionMemberState[]> {
+  ensureDiscussionTables();
+  const rows = getDb()
+    .prepare(
+      `SELECT * FROM discussion_member_state_events
+        WHERE session_id = ?
+        ORDER BY id ASC`,
+    )
+    .all(sessionId) as Record<string, unknown>[];
+  if (rows.length === 0) return [];
+
+  const currentTurn = Math.max(...rows.map((row) => Number(row.turn_no ?? 0)));
+  const byAgent = new Map<string, DiscussionMemberState>();
+
+  for (const row of rows) {
+    const agentId = String(row.agent_id);
+    const state: DiscussionMemberState = byAgent.get(agentId) ?? {
+      agentId,
+      turnNo: Number(row.turn_no ?? 0),
+      status: null,
+      muted: false,
+      mentionedByUser: false,
+      mentionedByAgentIds: [],
+      mentionsAgentIds: [],
+      updatedAt: String(row.updated_at ?? row.created_at ?? ''),
+    };
+    const eventType = String(row.event_type);
+    const turnNo = Number(row.turn_no ?? 0);
+
+    if (eventType === 'status') {
+      state.status = String(row.status ?? 'idle') as DiscussionMemberRunStatus;
+      state.turnNo = turnNo;
+    } else if (eventType === 'muted') {
+      state.muted = Number(row.muted ?? 0) === 1;
+      state.turnNo = turnNo;
+    } else if (eventType === 'mentioned_by' && turnNo === currentTurn) {
+      state.mentionedByUser = Number(row.from_user ?? 0) === 1 || state.mentionedByUser;
+      state.mentionedByAgentIds = [
+        ...new Set([
+          ...state.mentionedByAgentIds,
+          ...parseJsonArray(row.from_agent_ids_json).map(String),
+        ]),
+      ];
+      state.turnNo = turnNo;
+    } else if (eventType === 'mentions' && turnNo === currentTurn) {
+      state.mentionsAgentIds = [
+        ...new Set([
+          ...state.mentionsAgentIds,
+          ...parseJsonArray(row.to_agent_ids_json).map(String),
+        ]),
+      ];
+      state.turnNo = turnNo;
+    }
+
+    state.updatedAt = String(row.updated_at ?? row.created_at ?? state.updatedAt);
+    byAgent.set(agentId, state);
+  }
+
+  return [...byAgent.values()];
+}
+
+export async function setMemberMuted(
+  sessionId: string,
+  agentId: string,
+  muted: boolean,
+): Promise<void> {
+  ensureDiscussionTables();
+  const session = await getDiscussion(sessionId);
+  const states = await listMemberStates(sessionId);
+  const current = states.find((state) => state.agentId === agentId);
+  if (current?.muted === muted) return;
+
+  const now = nowIso();
+  const statements: { sql: string; params: (string | number | null)[] }[] = [
+    {
+      sql: `INSERT INTO discussion_member_state_events
+              (session_id, agent_id, turn_no, event_type, status, muted,
+               from_user, from_agent_ids_json, to_agent_ids_json, created_at, updated_at)
+            VALUES (?, ?, ?, 'muted', NULL, ?, 0, '[]', '[]', ?, ?)`,
+      params: [sessionId, agentId, session?.turnNo ?? 0, muted ? 1 : 0, now, now],
+    },
+  ];
+
+  if (muted) {
+    statements.push({
+      sql: `UPDATE discussion_mentions
+              SET status = 'canceled'
+            WHERE session_id = ? AND to_agent_id = ? AND status = 'pending'`,
+      params: [sessionId, agentId],
+    });
+  }
+
+  await writeSqlBatch({ transaction: true, statements });
+}
+
+export async function setMemberStatus(
+  sessionId: string,
+  agentId: string,
+  turnNo: number,
+  status: DiscussionMemberRunStatus,
+): Promise<void> {
+  ensureDiscussionTables();
+  const states = await listMemberStates(sessionId);
+  const current = states.find((state) => state.agentId === agentId);
+  if (current?.status === status && current.turnNo === turnNo) return;
+  await appendMemberStateEvent({ sessionId, agentId, turnNo, eventType: 'status', status });
 }
 
 export async function addMember(sessionId: string, agentId: string): Promise<void> {

@@ -11,6 +11,7 @@ import {
   deleteDiscussion,
   getAgent,
   removeMember,
+  setMemberMuted,
   updateAgent,
   type DiscussionAgent,
 } from './discussions.ts';
@@ -276,6 +277,23 @@ export async function removeDiscussionAction(formData: FormData): Promise<void> 
   const id = String(formData.get('id') ?? '').trim();
   if (id) await deleteDiscussion(id);
   revalidatePath('/discussions');
+}
+
+export async function toggleMuteAction(formData: FormData): Promise<void> {
+  const sessionId = String(formData.get('sessionId') ?? '').trim();
+  const agentId = String(formData.get('agentId') ?? '').trim();
+  const muted = formData.get('muted') === 'on';
+  if (sessionId && agentId) {
+    await setMemberMuted(sessionId, agentId, muted);
+    const agent = await getAgent(agentId);
+    await appendSystemNotice(
+      sessionId,
+      muted
+        ? `用户已将「${agent?.name ?? agentId}」静音：他不会回复，其他成员也不要继续要求他发言。`
+        : `用户已解除「${agent?.name ?? agentId}」的静音：从下一轮起他可以正常发言。`,
+    );
+  }
+  revalidatePath(`/discussions/${sessionId}`);
 }
 
 export async function addMemberAction(formData: FormData): Promise<void> {

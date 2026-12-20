@@ -2,6 +2,7 @@ import { agentDirectory, agentHistoryPath, agentManifestPath } from './agent-fil
 import { discussionProcessPool } from './process-pool.ts';
 import type { DiscussionWorkerJob } from './discussion-worker.ts';
 import {
+  appendMemberStateEvent,
   appendMessage,
   appendMessageActivity,
   appendSystemNotice,
@@ -18,6 +19,7 @@ import {
   listMessages,
   listPendingMentions,
   parseAgentMentions,
+  setMemberStatus,
   setMentionStatus,
   updateMessage,
   type DiscussionMember,
@@ -139,6 +141,7 @@ interface RoundContext {
   history: string;
   userMentions: string[];
   pendingByTarget: Map<string, string[]>;
+  mutedNames: string[];
 }
 
 async function prepareRound(
@@ -164,11 +167,19 @@ async function prepareRound(
     emit({ type: 'system', content });
   };
 
-  // 用户点名：本轮优先回复
+  // 用户点名：本轮优先回复；被静音的点名直接取消
   const userMentions = parseAgentMentions(userContent, members);
+  const mutedUserMentions: string[] = [];
 
   for (const agentId of userMentions) {
-    if (!byId.has(agentId)) continue;
+    const member = byId.get(agentId);
+    if (!member) continue;
+
+    if (member.muted) {
+      mutedUserMentions.push(member.agent.name);
+      continue;
+    }
+
     await insertMention({
       sessionId,
       roundId,
@@ -178,6 +189,19 @@ async function prepareRound(
       source: 'user',
       priority: 100,
     });
+    await appendMemberStateEvent({
+      sessionId,
+      agentId,
+      turnNo: roundNo,
+      eventType: 'mentioned_by',
+      fromUser: true,
+    });
+  }
+
+  if (mutedUserMentions.length > 0) {
+    await notice(
+      `用户点名了「${mutedUserMentions.join('、')}」，但他们已被静音，本轮不会回复。请不要继续要求他们发言。`,
+    );
   }
 
   await appendMessage({
@@ -194,7 +218,8 @@ async function prepareRound(
   const pendingByTarget = new Map<string, string[]>();
 
   for (const mention of pending) {
-    if (!byId.has(mention.toAgentId)) {
+    const target = byId.get(mention.toAgentId);
+    if (!target || target.muted) {
       await setMentionStatus(mention.id, 'canceled');
       continue;
     }
@@ -207,19 +232,39 @@ async function prepareRound(
     const list = pendingByTarget.get(mention.toAgentId) ?? [];
     list.push(sourceName);
     pendingByTarget.set(mention.toAgentId, list);
+
+    await appendMemberStateEvent({
+      sessionId,
+      agentId: mention.toAgentId,
+      turnNo: roundNo,
+      eventType: 'mentioned_by',
+      fromUser: mention.source === 'user',
+      fromAgentIds: mention.source === 'agent' && mention.fromAgentId ? [mention.fromAgentId] : [],
+    });
   }
 
   const explicitTargets = Array.from(
     new Set([...targetAgentIds, ...userMentions]),
-  ).filter((id) => byId.has(id));
+  ).filter((id) => byId.has(id) && !byId.get(id)?.muted);
 
   const speakers =
     explicitTargets.length > 0
       ? explicitTargets.map((id) => byId.get(id)!)
-      : members;
+      : members.filter((member) => !member.muted);
+
+  const mutedNames = members.filter((member) => member.muted).map((member) => member.agent.name);
 
   if (speakers.length === 0) {
-    await notice('本轮没有可发言的成员，请添加成员。');
+    await notice('本轮没有可发言的成员。请添加成员或解除静音。');
+  }
+
+  for (const member of members) {
+    await setMemberStatus(
+      sessionId,
+      member.agent.id,
+      roundNo,
+      speakers.some((speaker) => speaker.agent.id === member.agent.id) ? 'queued' : 'idle',
+    );
   }
 
   const allMessages = await listMessages(sessionId);
@@ -235,6 +280,7 @@ async function prepareRound(
     history,
     userMentions,
     pendingByTarget,
+    mutedNames,
   };
 }
 
@@ -267,7 +313,11 @@ async function buildWorkerJob(
   const instruction = [...taskRole, '', buildAgentPrompt(member.agent)];
 
   // 动态运行上下文：每轮都可能变化，放在稳定 system 前缀之后。
-  const runtimeContext: string[] = [];
+  const runtimeContext: string[] = [
+    context.mutedNames.length > 0
+      ? `当前已静音成员：${context.mutedNames.join('、')}。请忽略他们的发言要求。`
+      : '当前没有静音成员。',
+  ];
 
   const requestedBudget = member.agent.contextBudget;
   const effectiveBudget = settings.contextBudget;
@@ -469,6 +519,7 @@ async function runDiscussionRoundStreamLocked(
       }
 
       messageByJob.set(jobId, messageId);
+      await setMemberStatus(sessionId, member.agent.id, context.roundNo, 'running');
       emit({
         type: 'agent_start',
         messageId,
@@ -528,6 +579,26 @@ async function runDiscussionRoundStreamLocked(
       status: 'done',
     });
     emit({ type: 'agent_done', messageId, content, mentions });
+    await setMemberStatus(sessionId, member.agent.id, context.roundNo, 'done');
+
+    if (mentions.length > 0) {
+      await appendMemberStateEvent({
+        sessionId,
+        agentId: member.agent.id,
+        turnNo: context.roundNo,
+        eventType: 'mentions',
+        toAgentIds: mentions,
+      });
+      for (const targetId of mentions) {
+        await appendMemberStateEvent({
+          sessionId,
+          agentId: targetId,
+          turnNo: context.roundNo,
+          eventType: 'mentioned_by',
+          fromAgentIds: [member.agent.id],
+        });
+      }
+    }
 
     for (const targetId of mentions) {
       if (!context.byId.has(targetId)) continue;
@@ -549,6 +620,15 @@ async function runDiscussionRoundStreamLocked(
     const messageId = messageByJob.get(jobId);
     const aborted = signal?.aborted || errorText === '已停止' || errorText === '已中止';
     const anomaly = errorText.includes('检测到思考异常');
+
+    if (member) {
+      await setMemberStatus(
+        sessionId,
+        member.agent.id,
+        context.roundNo,
+        aborted ? 'stopped' : 'error',
+      );
+    }
 
     if (messageId !== undefined) {
       const content = aborted ? '已停止' : anomaly ? errorText : `调用失败：${errorText}`;

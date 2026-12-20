@@ -7,6 +7,7 @@ import remarkGfm from 'remark-gfm';
 import {
   addMemberAction,
   removeMemberAction,
+  toggleMuteAction,
 } from '@/server/discussion-actions';
 import type {
   DiscussionAgent,
@@ -710,6 +711,11 @@ export function DiscussionPanel({
   }
 
   function memberStatus(member: DiscussionMember): string {
+    if (member.muted) return '已静音';
+    if (member.runStatus === 'running') return '输出中';
+    if (member.runStatus === 'stopped') return '已停止';
+    if (member.runStatus === 'error') return '调用失败';
+
     for (let i = localMessages.length - 1; i >= 0; i -= 1) {
       const message = localMessages[i];
       if (message.role !== 'agent' || message.agentId !== member.agent.id) continue;
@@ -739,7 +745,9 @@ export function DiscussionPanel({
             >
               <div className="flex items-center gap-2.5">
                 <div
-                  className={`flex size-9 shrink-0 items-center justify-center rounded-full text-xs font-medium text-white ${avatarColor(index)}`}
+                  className={`flex size-9 shrink-0 items-center justify-center rounded-full text-xs font-medium text-white ${avatarColor(index)} ${
+                    member.muted ? 'opacity-40' : ''
+                  }`}
                 >
                   {member.agent.name.slice(0, 1)}
                 </div>
@@ -753,7 +761,11 @@ export function DiscussionPanel({
                       className={`shrink-0 rounded px-1 py-0.5 text-[10px] ${
                         status === '输出中'
                           ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-400'
-                          : 'bg-zinc-100 text-zinc-500 dark:bg-zinc-900 dark:text-zinc-400'
+                          : status === '已静音'
+                            ? 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-400'
+                            : status === '调用失败'
+                              ? 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-400'
+                              : 'bg-zinc-100 text-zinc-500 dark:bg-zinc-900 dark:text-zinc-400'
                       }`}
                     >
                       {status}
@@ -780,6 +792,7 @@ export function DiscussionPanel({
                     type="checkbox"
                     checked={checked}
                     onChange={() => toggleTarget(member.agent.id)}
+                    disabled={member.muted}
                     className="size-3"
                   />
                   点名
@@ -788,6 +801,18 @@ export function DiscussionPanel({
 
               {!compact && (
                 <div className="mt-2 flex flex-wrap items-center gap-1.5 pl-11">
+                  <form action={toggleMuteAction}>
+                    <input type="hidden" name="sessionId" value={sessionId} />
+                    <input type="hidden" name="agentId" value={member.agent.id} />
+                    <input type="hidden" name="muted" value={member.muted ? '' : 'on'} />
+                    <button
+                      type="submit"
+                      className="rounded border border-zinc-200 px-1.5 py-0.5 text-[11px] text-zinc-500 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900"
+                    >
+                      {member.muted ? '解除' : '静音'}
+                    </button>
+                  </form>
+
                   <label className="cursor-pointer rounded border border-zinc-200 px-1.5 py-0.5 text-[11px] text-zinc-500 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900">
                     {uploadingFor === member.agent.id ? '上传中' : '＋资料'}
                     <input
