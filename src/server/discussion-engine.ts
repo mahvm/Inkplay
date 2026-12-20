@@ -23,8 +23,6 @@ import {
   type DiscussionMessageActivity,
 } from './discussions.ts';
 
-const SKIP_PATTERN = /^[（(]?(本轮)?无补充[）)]?[。.!！]?$/;
-
 export type DiscussionEvent =
   | { type: 'thread_agent_register'; registration: unknown }
   | { type: 'round'; roundNo: number }
@@ -540,7 +538,7 @@ async function runDiscussionRoundStreamLocked(
     const existingMessageId = messageByJob.get(jobId);
     const exchangeRows = exchangeRowIdsByJob.get(jobId) ?? [];
 
-    if (!content || SKIP_PATTERN.test(content)) {
+    if (!content) {
       for (const rowId of exchangeRows) {
         await deleteMessage(rowId);
       }
@@ -548,6 +546,7 @@ async function runDiscussionRoundStreamLocked(
       if (existingMessageId !== undefined) {
         emit({ type: 'agent_skip', messageId: existingMessageId });
       }
+      await setMemberStatus(sessionId, member.agent.id, context.roundNo, 'done');
       return;
     }
 
