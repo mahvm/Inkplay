@@ -169,10 +169,8 @@ export function parseWorkflowDsl(value: unknown): AgentWorkflowDsl {
       throw new Error(`起始节点不能有入边：${edge.id}`);
     }
   }
-  if (dsl.version >= 3) {
-    const errors = validateWorkflowDsl(dsl);
-    if (errors.length > 0) throw new Error(errors.join('；'));
-  }
+  const errors = validateWorkflowDsl(dsl);
+  if (errors.length > 0) throw new Error(errors.join('；'));
   return dsl;
 }
 
@@ -269,7 +267,7 @@ export async function saveWorkflowDefinition(input: {
   if (existing) {
     await writeSql(
       `UPDATE workflow_definitions
-          SET name = ?, version = ?, dsl_json = ?, status = 'draft', updated_at = ?
+          SET name = ?, version = ?, dsl_json = ?, status = 'published', updated_at = ?
         WHERE id = ?`,
       [input.name, version, JSON.stringify(parsed), now, id],
     );
@@ -277,7 +275,7 @@ export async function saveWorkflowDefinition(input: {
     await writeSqlInsert(
       `INSERT INTO workflow_definitions
          (id, name, version, status, dsl_json, created_at, updated_at)
-       VALUES (?, ?, ?, 'draft', ?, ?, ?)`,
+       VALUES (?, ?, ?, 'published', ?, ?, ?)`,
       [id, input.name, version, JSON.stringify(parsed), now, now],
     );
   }

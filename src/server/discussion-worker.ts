@@ -2697,15 +2697,6 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       phase: 'next' as const,
       finalText: interpolateTemplate(String(node.config?.answer ?? ''), state),
     }),
-    think: (_node, state) => thinkNode(state),
-    act: (_node, state) => actNode(state),
-    observe: (_node, state) => observeNode(state),
-    reflect: (_node, state) => reflectNode(state),
-    finalize: (_node, state) => finalizeNode(state),
-    loop: (node, state) => {
-      const decision = loopDecision(node, state);
-      return { phase: decision.phase, workflowVars: decision.vars };
-    },
     end: () => ({ phase: 'end' as const }),
   };
 

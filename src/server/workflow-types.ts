@@ -24,13 +24,7 @@ export type AgentWorkflowNodeType =
   | 'loop_start'
   | 'loop_end'
   | 'end'
-  | 'answer'
-  | 'think'
-  | 'act'
-  | 'observe'
-  | 'reflect'
-  | 'finalize'
-  | 'loop';
+  | 'answer';
 
 export interface AgentWorkflowNode {
   id: string;
@@ -265,82 +259,21 @@ export const WORKFLOW_NODE_REGISTRY: Record<
     outputs: [],
     fields: [{ key: 'answer', label: '回答模板', type: 'textarea' }],
   },
-  think: {
-    label: '思考（兼容）',
-    category: '兼容节点',
-    description: '旧固定流程节点。',
-    handles: ['act', 'reflect', 'finalize', 'end'],
-    outputs: [],
-    fields: [],
-  },
-  act: {
-    label: '工具执行（兼容）',
-    category: '兼容节点',
-    description: '旧固定流程节点。',
-    handles: ['act', 'observe'],
-    outputs: [],
-    fields: [],
-  },
-  observe: {
-    label: '观察（兼容）',
-    category: '兼容节点',
-    description: '旧固定流程节点。',
-    handles: ['reflect'],
-    outputs: [],
-    fields: [],
-  },
-  reflect: {
-    label: '反思（兼容）',
-    category: '兼容节点',
-    description: '旧固定流程节点。',
-    handles: ['think', 'act', 'finalize', 'end'],
-    outputs: [],
-    fields: [],
-  },
-  finalize: {
-    label: '最终化（兼容）',
-    category: '兼容节点',
-    description: '旧固定流程节点。',
-    handles: ['finalize', 'end'],
-    outputs: [],
-    fields: [],
-  },
-  loop: {
-    label: '循环（兼容）',
-    category: '兼容节点',
-    description: '旧分支式循环节点。',
-    handles: ['loop', 'exit'],
-    outputs: [],
-    fields: [],
-  },
 };
 
 export const DEFAULT_AGENT_WORKFLOW: AgentWorkflowDsl = {
   kind: 'agent-workflow',
-  version: 3,
+  version: 4,
   graph: {
     startNodeId: 'start',
     nodes: [
       { id: 'start', type: 'start', title: '开始' },
-      { id: 'llm', type: 'llm', title: '模型调用', config: { toolChoice: 'auto' } },
-      { id: 'tool', type: 'tool', title: '工具执行' },
-      { id: 'final_llm', type: 'llm', title: '最终回答', config: { toolChoice: 'none' } },
-      {
-        id: 'condition',
-        type: 'condition',
-        title: '是否已有最终答复',
-        config: { expression: 'state.finalText != ""' },
-      },
+      { id: 'llm', type: 'llm', title: '模型调用', config: { toolChoice: 'none' } },
       { id: 'end', type: 'end', title: '结束' },
     ],
     edges: [
       { id: 'start:llm', source: 'start', target: 'llm', sourceHandle: 'next' },
-      { id: 'llm:tool', source: 'llm', target: 'tool', sourceHandle: 'act' },
-      { id: 'llm:condition', source: 'llm', target: 'condition', sourceHandle: 'next' },
-      { id: 'tool:final_llm', source: 'tool', target: 'final_llm', sourceHandle: 'next' },
-      { id: 'final_llm:condition', source: 'final_llm', target: 'condition', sourceHandle: 'next' },
-      { id: 'condition:end', source: 'condition', target: 'end', sourceHandle: 'true' },
-      { id: 'condition:finish', source: 'condition', target: 'end', sourceHandle: 'false' },
+      { id: 'llm:end', source: 'llm', target: 'end', sourceHandle: 'next' },
     ],
   },
 };

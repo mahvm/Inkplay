@@ -198,6 +198,11 @@ export function WorkflowEditor({
     agents.find((agent) => agent.workflowId === definition.id)?.id ?? '',
   );
   const [runs, setRuns] = useState<WorkflowRun[]>([]);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    nodeId?: string;
+  } | null>(null);
 
   const selectedNode = nodes.find((node) => node.id === selectedId) ?? null;
   const nodeStatusById = useMemo(() => {
@@ -325,11 +330,12 @@ export function WorkflowEditor({
     );
   }
 
-  function deleteNode() {
-    if (!selectedId || selectedId === startNodeId) return;
-    setNodes((current) => current.filter((node) => node.id !== selectedId));
+  function deleteNode(id?: string) {
+    const targetId = id ?? selectedId;
+    if (!targetId || targetId === startNodeId) return;
+    setNodes((current) => current.filter((node) => node.id !== targetId));
     setEdges((current) =>
-      current.filter((edge) => edge.source !== selectedId && edge.target !== selectedId),
+      current.filter((edge) => edge.source !== targetId && edge.target !== targetId),
     );
     setSelectedId(null);
   }
@@ -412,7 +418,7 @@ export function WorkflowEditor({
             disabled={saving}
             className="rounded-lg border px-2 py-1 text-xs disabled:opacity-50"
           >
-            保存草稿
+            保存
           </button>
           <button
             type="button"
@@ -420,22 +426,9 @@ export function WorkflowEditor({
             disabled={saving}
             className="rounded-lg bg-zinc-900 px-2 py-1 text-xs text-white disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
           >
-            保存并发布
+            保存并应用
           </button>
           {message ? <span className="text-xs text-emerald-600">{message}</span> : null}
-        </div>
-
-        <div className="flex flex-wrap gap-1">
-          {NODE_TYPES.map((type) => (
-            <button
-              key={type}
-              type="button"
-              onClick={() => addNode(type)}
-              className="rounded border border-dashed border-zinc-300 px-2 py-1 text-[11px] text-zinc-500 dark:border-zinc-700"
-            >
-              + {WORKFLOW_NODE_REGISTRY[type].label}
-            </button>
-          ))}
         </div>
 
         <div className="min-h-[520px] flex-1 rounded-lg border border-zinc-200 dark:border-zinc-800">
@@ -448,7 +441,19 @@ export function WorkflowEditor({
             onConnect={onConnect}
             isValidConnection={(connection) => connection.source !== connection.target}
             onNodeClick={(_, node) => setSelectedId(node.id)}
-            onPaneClick={() => setSelectedId(null)}
+            onPaneClick={() => {
+              setSelectedId(null);
+              setContextMenu(null);
+            }}
+            onPaneContextMenu={(event) => {
+              event.preventDefault();
+              setContextMenu({ x: event.clientX, y: event.clientY });
+            }}
+            onNodeContextMenu={(event, node) => {
+              event.preventDefault();
+              setSelectedId(node.id);
+              setContextMenu({ x: event.clientX, y: event.clientY, nodeId: node.id });
+            }}
             fitView
           >
             <Background />
@@ -562,7 +567,7 @@ export function WorkflowEditor({
               {selectedNode.id !== startNodeId ? (
                 <button
                   type="button"
-                  onClick={deleteNode}
+                  onClick={() => deleteNode()}
                   className="rounded border border-red-200 px-2 py-1 text-xs text-red-600"
                 >
                   删除节点
@@ -676,6 +681,60 @@ export function WorkflowEditor({
           </div>
         </section>
       </aside>
+
+      {contextMenu ? (
+        <div
+          className="fixed z-50 w-56 rounded-lg border border-zinc-200 bg-white p-1 text-xs shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onClick={(event) => event.stopPropagation()}
+        >
+          {contextMenu.nodeId ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setStartNodeId(contextMenu.nodeId!);
+                  setContextMenu(null);
+                }}
+                className="block w-full rounded px-2 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                设为起始节点
+              </button>
+              {contextMenu.nodeId !== startNodeId ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    deleteNode(contextMenu.nodeId!);
+                    setContextMenu(null);
+                  }}
+                  className="block w-full rounded px-2 py-1.5 text-left text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
+                >
+                  删除节点
+                </button>
+              ) : null}
+            </>
+          ) : (
+            <>
+              <div className="px-2 py-1 text-[10px] uppercase tracking-wide text-zinc-400">
+                添加节点
+              </div>
+              {NODE_TYPES.map((type) => (
+                <button
+                  key={type}
+                  type="button"
+                  onClick={() => {
+                    addNode(type);
+                    setContextMenu(null);
+                  }}
+                  className="block w-full rounded px-2 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                >
+                  {WORKFLOW_NODE_REGISTRY[type].label}
+                </button>
+              ))}
+            </>
+          )}
+        </div>
+      ) : null}
     </div>
   );
 }
