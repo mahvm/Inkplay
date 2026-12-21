@@ -278,6 +278,8 @@ export function DiscussionPanel({
   messages,
   toolCalls,
   messageActivities,
+  initialHasMore,
+  initialOldestCursorId,
   filesByAgent,
   allAgents,
 }: {
@@ -286,6 +288,8 @@ export function DiscussionPanel({
   messages: DiscussionMessage[];
   toolCalls: DiscussionToolCall[];
   messageActivities: DiscussionMessageActivity[];
+  initialHasMore: boolean;
+  initialOldestCursorId?: number;
   filesByAgent: Record<string, DiscussionAgentFile[]>;
   allAgents: DiscussionAgent[];
 }) {
@@ -298,6 +302,8 @@ export function DiscussionPanel({
   const [localMessages, setLocalMessages] = useState<DiscussionMessage[]>(messages);
   const [localToolCalls, setLocalToolCalls] = useState<DiscussionToolCall[]>(toolCalls);
   const [localActivities, setLocalActivities] = useState<DiscussionMessageActivity[]>(messageActivities);
+  const [hasMore, setHasMore] = useState(initialHasMore);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [showMobileMembers, setShowMobileMembers] = useState(false);
   const [showMobileTools, setShowMobileTools] = useState(false);
   const [awayFromBottom, setAwayFromBottom] = useState(false);
@@ -307,28 +313,66 @@ export function DiscussionPanel({
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const followRef = useRef(true);
+  const oldestCursorRef = useRef<number | undefined>(initialOldestCursorId);
   const router = useRouter();
 
+  function mergeMessages(
+    older: DiscussionMessage[],
+    newer: DiscussionMessage[],
+  ): DiscussionMessage[] {
+    const persisted = new Map<number, DiscussionMessage>();
+    const local = new Map<number, DiscussionMessage>();
+    for (const message of [...older, ...newer]) {
+      if (message.id > 0) persisted.set(message.id, message);
+      else if (message.status === 'streaming') local.set(message.id, message);
+    }
+    return [
+      ...[...persisted.values()].sort(
+        (a, b) => (a.cursorId ?? a.id) - (b.cursorId ?? b.id),
+      ),
+      ...[...local.values()].sort((a, b) => a.id - b.id),
+    ];
+  }
+
+  function mergeActivities(
+    older: DiscussionMessageActivity[],
+    newer: DiscussionMessageActivity[],
+  ): DiscussionMessageActivity[] {
+    const merged = new Map<string, DiscussionMessageActivity>();
+    for (const activity of [...older, ...newer]) {
+      merged.set(`${activity.messageId}:${activity.seq}`, activity);
+    }
+    return [...merged.values()].sort(
+      (a, b) => a.messageId - b.messageId || a.seq - b.seq,
+    );
+  }
+
+  function mergeToolCalls(
+    older: DiscussionToolCall[],
+    newer: DiscussionToolCall[],
+  ): DiscussionToolCall[] {
+    const seen = new Set<string>();
+    return [...older, ...newer]
+      .filter((call) => {
+        const key = `${toolCallKey(call)}:${call.id}:${String(call.details?.phase ?? 'end')}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .sort((a, b) => a.id - b.id);
+  }
+
   useEffect(() => {
-    setLocalMessages((current) => {
-      const hasStreaming = current.some((message) => message.status === 'streaming');
-      return hasStreaming ? current : messages;
-    });
+    setLocalMessages((current) => mergeMessages(current, messages));
   }, [messages]);
 
   useEffect(() => {
-    setLocalToolCalls(toolCalls);
+    setLocalToolCalls((current) => mergeToolCalls(current, toolCalls));
   }, [toolCalls]);
 
   useEffect(() => {
-    setLocalActivities((current) => {
-      const hasStreaming = current.some((item) => {
-        const message = messages.find((candidate) => candidate.id === item.messageId);
-        return message?.status === 'streaming';
-      });
-      return hasStreaming ? current : messageActivities;
-    });
-  }, [messageActivities, messages]);
+    setLocalActivities((current) => mergeActivities(current, messageActivities));
+  }, [messageActivities]);
 
   const toolContextBlocks = useMemo(() => coalesceToolCalls(localToolCalls), [localToolCalls]);
   const toolBlocksByMessage = useMemo(() => {
@@ -397,6 +441,52 @@ export function DiscussionPanel({
     followRef.current = true;
     setAwayFromBottom(false);
     bottomRef.current?.scrollIntoView({ block: 'end' });
+  }
+
+  async function loadOlder() {
+    if (loadingMore || !hasMore || busy) return;
+    const firstPersisted = localMessages.find((message) => message.id > 0);
+    const cursor =
+      firstPersisted?.cursorId ?? firstPersisted?.id ?? oldestCursorRef.current;
+    if (!cursor) return;
+
+    setLoadingMore(true);
+    followRef.current = false;
+    const box = scrollRef.current;
+    const previousHeight = box?.scrollHeight ?? 0;
+    const previousTop = box?.scrollTop ?? 0;
+
+    try {
+      const res = await fetch(
+        `/api/discussions/${encodeURIComponent(sessionId)}/messages?before=${cursor}&limit=30`,
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        messages: DiscussionMessage[];
+        messageActivities: DiscussionMessageActivity[];
+        toolCalls: DiscussionToolCall[];
+        hasMore: boolean;
+        oldestCursorId: number | null;
+      };
+
+      setLocalMessages((current) => mergeMessages(data.messages, current));
+      setLocalActivities((current) => mergeActivities(data.messageActivities, current));
+      setLocalToolCalls((current) => mergeToolCalls(current, data.toolCalls));
+      setHasMore(data.hasMore);
+      if (data.oldestCursorId !== null) {
+        oldestCursorRef.current = Math.min(
+          oldestCursorRef.current ?? data.oldestCursorId,
+          data.oldestCursorId,
+        );
+      }
+
+      requestAnimationFrame(() => {
+        if (!box) return;
+        box.scrollTop = box.scrollHeight - previousHeight + previousTop;
+      });
+    } finally {
+      setLoadingMore(false);
+    }
   }
 
   function toggleTarget(id: string) {
@@ -1091,6 +1181,18 @@ export function DiscussionPanel({
             </button>
           )}
           <div className="mx-auto flex max-w-4xl flex-col gap-4">
+            {hasMore && (
+              <div className="flex justify-center pb-2">
+                <button
+                  type="button"
+                  onClick={() => void loadOlder()}
+                  disabled={loadingMore || busy}
+                  className="rounded-full border border-zinc-200 px-3 py-1 text-xs text-zinc-500 transition-colors hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                >
+                  {loadingMore ? '加载中…' : '加载更早消息'}
+                </button>
+              </div>
+            )}
             {localMessages.length === 0 && (
               <p className="py-16 text-center text-sm text-zinc-400 dark:text-zinc-500">
                 写下第一个剧情问题，开启第 1 轮。
@@ -1176,7 +1278,7 @@ export function DiscussionPanel({
                           if (activity.kind === 'text') {
                             return (
                               <div
-                                key={`activity-${activity.id}`}
+                                key={`activity-${activity.messageId}-${activity.seq}`}
                                 className="whitespace-pre-wrap text-sm leading-7 text-zinc-800 dark:text-zinc-100"
                               >
                                 <MarkdownContent content={activity.text} />
@@ -1187,7 +1289,7 @@ export function DiscussionPanel({
                           const key = activity.toolCallId ?? `db:${activity.toolCallDbId ?? 0}`;
                           const block = toolBlockByActivity.get(key);
                           return block ? (
-                            <div key={`activity-${activity.id}`}>{renderToolContextBlock(block)}</div>
+                            <div key={`activity-${activity.messageId}-${activity.seq}`}>{renderToolContextBlock(block)}</div>
                           ) : null;
                         })}
                         {message.status === 'streaming' && (

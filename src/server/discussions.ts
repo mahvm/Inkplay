@@ -5,7 +5,7 @@ import {
   writeSqlBatch,
   writeSqlInsert,
 } from './db-writer.ts';
-import { decodeTextFile } from './chat-files.ts';
+import { decodeTextFile } from './text-file.ts';
 import {
   getAgentPrivateDb,
   listAgentExchanges,
@@ -107,6 +107,7 @@ export type DiscussionRole = 'user' | 'agent' | 'system';
 
 export interface DiscussionMessage {
   id: number;
+  cursorId?: number;
   sessionId: string;
   turnNo: number | null;
   agentId: string | null;
@@ -1049,6 +1050,7 @@ function toSession(r: Record<string, unknown>): DiscussionSession {
 
 interface DiscussionMessageGroup {
   representativeId: number;
+  cursorId: number;
   rowIds: number[];
   exchangeIds: number[];
   role: DiscussionRole;
@@ -1060,9 +1062,13 @@ interface DiscussionMessageGroup {
   createdAt: string;
 }
 
-function loadMessageGroups(sessionId: string): {
+function loadMessageGroups(
+  sessionId: string,
+  options?: { limit?: number; beforeCursorId?: number },
+): {
   groups: DiscussionMessageGroup[];
   statusByTurnAgent: Map<string, DiscussionMemberRunStatus>;
+  hasMore: boolean;
 } {
   const db = getDb();
   const rows = db
@@ -1125,6 +1131,7 @@ function loadMessageGroups(sessionId: string): {
       }
       const group: DiscussionMessageGroup = {
         representativeId: Number(row.id),
+        cursorId: Number(row.id),
         rowIds: [Number(row.id)],
         exchangeIds:
           row.exchange_id === null || row.exchange_id === undefined
@@ -1145,6 +1152,7 @@ function loadMessageGroups(sessionId: string): {
 
     groups.push({
       representativeId: Number(row.id),
+      cursorId: Number(row.id),
       rowIds: [Number(row.id)],
       exchangeIds: [],
       role,
@@ -1157,7 +1165,17 @@ function loadMessageGroups(sessionId: string): {
     });
   }
 
-  return { groups, statusByTurnAgent };
+  const beforeCursorId = options?.beforeCursorId;
+  const candidates =
+    beforeCursorId === undefined
+      ? groups
+      : groups.filter((group) => group.cursorId < beforeCursorId);
+  const limit = options?.limit;
+  const page =
+    limit === undefined ? candidates : candidates.slice(Math.max(0, candidates.length - limit));
+  const hasMore = limit === undefined ? false : candidates.length > page.length;
+
+  return { groups: page, statusByTurnAgent, hasMore };
 }
 
 function loadExchangesForGroups(
@@ -1681,11 +1699,12 @@ export async function removeMember(sessionId: string, agentId: string): Promise<
   );
 }
 
-export async function listMessages(sessionId: string): Promise<DiscussionMessage[]> {
-  ensureDiscussionTables();
-  const { groups, statusByTurnAgent } = loadMessageGroups(sessionId);
-  const exchangesByAgent = loadExchangesForGroups(sessionId, groups);
-
+function buildMessages(
+  sessionId: string,
+  groups: DiscussionMessageGroup[],
+  statusByTurnAgent: Map<string, DiscussionMemberRunStatus>,
+  exchangesByAgent: Map<string, Map<number, Record<string, unknown>>>,
+): DiscussionMessage[] {
   const messages: DiscussionMessage[] = [];
   for (const group of groups) {
     if (group.role === 'agent' && group.agentId) {
@@ -1707,6 +1726,7 @@ export async function listMessages(sessionId: string): Promise<DiscussionMessage
       }
       messages.push({
         id: group.representativeId,
+        cursorId: group.cursorId,
         sessionId,
         turnNo: group.turnNo,
         agentId: group.agentId,
@@ -1728,6 +1748,7 @@ export async function listMessages(sessionId: string): Promise<DiscussionMessage
     }
     messages.push({
       id: group.representativeId,
+      cursorId: group.cursorId,
       sessionId,
       turnNo: group.turnNo,
       agentId: group.agentId,
@@ -1746,12 +1767,21 @@ export async function listMessages(sessionId: string): Promise<DiscussionMessage
   return messages;
 }
 
-export async function listMessageActivities(
+export async function listMessages(
   sessionId: string,
-): Promise<DiscussionMessageActivity[]> {
+  options?: { limit?: number; beforeCursorId?: number },
+): Promise<DiscussionMessage[]> {
   ensureDiscussionTables();
-  const { groups } = loadMessageGroups(sessionId);
+  const { groups, statusByTurnAgent } = loadMessageGroups(sessionId, options);
   const exchangesByAgent = loadExchangesForGroups(sessionId, groups);
+  return buildMessages(sessionId, groups, statusByTurnAgent, exchangesByAgent);
+}
+
+function buildMessageActivities(
+  sessionId: string,
+  groups: DiscussionMessageGroup[],
+  exchangesByAgent: Map<string, Map<number, Record<string, unknown>>>,
+): DiscussionMessageActivity[] {
   const activities: DiscussionMessageActivity[] = [];
   let activityId = 1;
 
@@ -1805,6 +1835,16 @@ export async function listMessageActivities(
   }
 
   return activities;
+}
+
+export async function listMessageActivities(
+  sessionId: string,
+  options?: { limit?: number; beforeCursorId?: number },
+): Promise<DiscussionMessageActivity[]> {
+  ensureDiscussionTables();
+  const { groups } = loadMessageGroups(sessionId, options);
+  const exchangesByAgent = loadExchangesForGroups(sessionId, groups);
+  return buildMessageActivities(sessionId, groups, exchangesByAgent);
 }
 
 function toToolCall(r: Record<string, unknown>): DiscussionToolCall {
@@ -1893,6 +1933,38 @@ export async function listToolCalls(sessionId: string): Promise<DiscussionToolCa
   }
 
   return rows.sort((a, b) => a.roundNo - b.roundNo || a.id - b.id);
+}
+
+/**
+ * 一次取回同一页的消息、活动、工具记录，保证三者边界一致。
+ */
+export async function loadDiscussionPage(
+  sessionId: string,
+  options?: { limit?: number; beforeCursorId?: number },
+): Promise<{
+  messages: DiscussionMessage[];
+  messageActivities: DiscussionMessageActivity[];
+  toolCalls: DiscussionToolCall[];
+  hasMore: boolean;
+  oldestCursorId: number | null;
+}> {
+  ensureDiscussionTables();
+  const { groups, statusByTurnAgent, hasMore } = loadMessageGroups(sessionId, options);
+  const exchangesByAgent = loadExchangesForGroups(sessionId, groups);
+  const messages = buildMessages(sessionId, groups, statusByTurnAgent, exchangesByAgent);
+  const messageActivities = buildMessageActivities(sessionId, groups, exchangesByAgent);
+  const agentTurns = new Set(
+    groups
+      .filter((group) => group.role === 'agent' && group.agentId && group.turnNo !== null)
+      .map((group) => `${group.turnNo}:${group.agentId}`),
+  );
+  const toolCalls = (await listToolCalls(sessionId)).filter((call) =>
+    agentTurns.has(`${call.roundNo}:${call.agentId}`),
+  );
+  const oldestCursorId =
+    groups.length > 0 ? Math.min(...groups.map((group) => group.cursorId)) : null;
+
+  return { messages, messageActivities, toolCalls, hasMore, oldestCursorId };
 }
 
 export async function createRound(input: {

@@ -46,9 +46,6 @@ export function WorkspaceShell({
           <Link href="/stats" className={active === 'stats' ? 'home-nav active' : 'home-nav'}>
             码字统计
           </Link>
-          <Link href="/chat" className="home-nav">
-            AI 对话
-          </Link>
           <Link href="/discussions" className="home-nav">
             剧情讨论
           </Link>

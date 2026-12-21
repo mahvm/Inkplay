@@ -2,7 +2,6 @@ import type { AiSettings } from './settings.ts';
 import { recordAiCall, type AiCallStatus, type AiUsageSource } from './records.ts';
 import { resolveAdapter } from './registry.ts';
 import { resolveProviderApi } from './resolve-api.ts';
-import { originOf, readError } from './transport.ts';
 import type {
   AiUsage,
   AssistantMessage,
@@ -23,13 +22,6 @@ export type {
   StreamResult,
 } from './types.ts';
 
-/** 服务商文件接口返回的编号 */
-export interface ProviderFile {
-  id: string;
-  filename: string;
-  bytes: number;
-}
-
 /** 调用来源；worker 不直接写库，统一由主进程记账。 */
 export type AiCallContext = {
   scene?: string;
@@ -38,39 +30,6 @@ export type AiCallContext = {
   bookId?: string | null;
   chapterId?: number | null;
 };
-
-/** 按参考客户端的方式，把文件上传到服务商文件接口。 */
-export async function uploadProviderFile(options: {
-  settings: AiSettings;
-  filename: string;
-  content: string;
-}): Promise<ProviderFile> {
-  const { settings, filename, content } = options;
-  const bytes = new TextEncoder().encode(content);
-  const form = new FormData();
-  form.append('purpose', 'user_data');
-  form.append('file', new Blob([bytes], { type: 'text/plain' }), filename);
-
-  const res = await fetch(`${originOf(settings.baseUrl)}/anthropic/v1/files`, {
-    method: 'POST',
-    headers: {
-      ...(settings.apiKey
-        ? { Authorization: `Bearer ${settings.apiKey}`, 'x-api-key': settings.apiKey }
-        : {}),
-      'anthropic-beta': 'files-api-2025-04-14',
-    },
-    body: form,
-  });
-
-  if (!res.ok) throw new Error(await readError(res));
-
-  const json = await res.json();
-  return {
-    id: String(json?.id ?? ''),
-    filename: String(json?.filename ?? filename),
-    bytes: Number(json?.size_bytes ?? bytes.byteLength),
-  };
-}
 
 function usageSource(usage: AiUsage): AiUsageSource {
   return typeof usage.promptTokens === 'number' || typeof usage.completionTokens === 'number'
@@ -191,59 +150,6 @@ async function dispatch(
       ? { fileIds: (request as ChatRequest & { fileIds?: string[] }).fileIds }
       : {},
   } as ChatRequest & { fileIds?: string[] });
-}
-
-export async function streamChatWithFiles(options: {
-  settings: AiSettings;
-  messages: ChatTurn[];
-  /** 服务商 Files API 返回的文件编号 */
-  fileIds: string[];
-  signal?: AbortSignal;
-  disableThinking?: boolean;
-  onDelta?: (text: string) => void;
-  onReasoning?: (text: string) => void;
-  context?: AiCallContext;
-  recordCalls?: boolean;
-}): Promise<StreamResult> {
-  const startedAt = Date.now();
-  try {
-    const request = {
-      ...buildRequest(options),
-      fileIds: options.fileIds,
-    } as ChatRequest & { fileIds: string[] };
-    const message = await dispatch(options.settings, 'anthropic-messages', request, {
-      maxTokens: null,
-      disableThinking: options.disableThinking ?? false,
-      fileIds: options.fileIds,
-    });
-    const result = toStreamResult(message);
-
-    if (options.recordCalls !== false) {
-      await recordCall({
-        settings: options.settings,
-        messages: options.messages,
-        context: options.context ?? {},
-        startedAt,
-        status: options.signal?.aborted ? 'cancelled' : 'success',
-        usage: result.usage,
-        output: result.text || result.reasoning,
-      });
-    }
-    return result;
-  } catch (error) {
-    if (options.recordCalls !== false) {
-      await recordCall({
-        settings: options.settings,
-        messages: options.messages,
-        context: options.context ?? {},
-        startedAt,
-        status: options.signal?.aborted ? 'cancelled' : 'error',
-        usage: {},
-        errorMsg: errorMessage(error),
-      });
-    }
-    throw error;
-  }
 }
 
 export async function streamChat(options: {

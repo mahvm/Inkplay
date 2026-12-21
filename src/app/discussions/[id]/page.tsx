@@ -6,9 +6,7 @@ import {
   listAgentFiles,
   listAgents,
   listMembers,
-  listMessageActivities,
-  listMessages,
-  listToolCalls,
+  loadDiscussionPage,
 } from '@/server/discussions';
 import { DiscussionPanel } from './DiscussionPanel';
 
@@ -28,13 +26,12 @@ export default async function DiscussionPage({ params }: Props) {
   const session = await getDiscussion(id);
   if (!session) notFound();
 
-  const [members, messages, toolCalls, messageActivities, allAgents] = await Promise.all([
+  const [members, page, allAgents] = await Promise.all([
     listMembers(id),
-    listMessages(id),
-    listToolCalls(id),
-    listMessageActivities(id),
+    loadDiscussionPage(id, { limit: 30 }),
     listAgents(),
   ]);
+  const { messages, messageActivities, toolCalls, hasMore, oldestCursorId } = page;
 
   const filesByAgent: Record<string, Awaited<ReturnType<typeof listAgentFiles>>> = {};
   for (const member of members) {
@@ -72,6 +69,8 @@ export default async function DiscussionPage({ params }: Props) {
         messages={messages}
         toolCalls={toolCalls}
         messageActivities={messageActivities}
+        initialHasMore={hasMore}
+        initialOldestCursorId={oldestCursorId ?? undefined}
         filesByAgent={filesByAgent}
         allAgents={allAgents}
       />

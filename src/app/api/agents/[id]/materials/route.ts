@@ -1,5 +1,5 @@
 import { getBookMeta } from '@/server/books';
-import { decodeTextFile } from '@/server/chat-files';
+import { decodeTextFile } from '@/server/text-file';
 import { buildBookExport, parseChapterSelection } from '@/server/export';
 import {
   addAgentPrivateFile,

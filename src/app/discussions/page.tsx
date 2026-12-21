@@ -22,12 +22,6 @@ export default async function DiscussionsPage() {
         >
           ← 书库
         </Link>
-        <Link
-          href="/chat"
-          className="text-zinc-400 transition-colors hover:text-zinc-700 dark:text-zinc-500 dark:hover:text-zinc-300"
-        >
-          问答
-        </Link>
       </nav>
 
       <header className="mb-8 flex flex-wrap items-end justify-between gap-4">

@@ -222,7 +222,6 @@ export default async function Home() {
                 title="批量压缩"
                 description="选择一个或多个智能体"
               />
-              <ToolCard href="/chat" title="AI 对话" description="自由讨论设定与剧情" />
               <ToolCard href="/discussions" title="剧情讨论" description="多智能体异源碰撞" />
             </div>
           </section>
