@@ -2461,28 +2461,136 @@ function buildAgentGraph(deps: AgentGraphDeps) {
     }
   };
 
+  const interpolateTemplate = (text: string, state: AgentState): string =>
+    text.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_match, path: string) => {
+      const value = path.startsWith('state.')
+        ? readExpressionPath(state, path.slice(6))
+        : path.startsWith('vars.')
+          ? readExpressionPath(state.workflowVars, path.slice(5))
+          : readExpressionPath(state.workflowVars, path);
+      return value === undefined || value === null ? '' : String(value);
+    });
+
+  const loopDecision = (node: AgentWorkflowNode, state: AgentState) => {
+    const key = `__loop_${node.id}`;
+    const current = Number(state.workflowVars?.[key] ?? 0) + 1;
+    const maxIterations = Math.max(1, Number(node.config?.maxIterations ?? 1));
+    const until = String(node.config?.untilExpression ?? '');
+    const exit = until ? evaluateExpression(until, state) : current >= maxIterations;
+    return {
+      vars: { ...state.workflowVars, [key]: current, [`${node.id}.index`]: current },
+      phase: exit ? ('exit' as const) : ('loop' as const),
+    };
+  };
+
   const handlers: Record<string, WorkflowNodeHandler> = {
     start: () => ({ phase: 'next' as const }),
-    think: (_node, state) => thinkNode(state),
-    act: (_node, state) => actNode(state),
-    observe: (_node, state) => observeNode(state),
-    reflect: (_node, state) => reflectNode(state),
-    finalize: (_node, state) => finalizeNode(state),
+    llm: async (node, state) => {
+      const prompt = interpolateTemplate(String(node.config?.prompt ?? ''), state);
+      const turns = prompt
+        ? [...state.turns, { role: 'system', content: prompt } as (typeof state.turns)[number]]
+        : state.turns;
+      const patch = await thinkNode({ ...state, turns });
+      const phase = patch.phase === 'act' ? ('act' as const) : ('next' as const);
+      return {
+        ...patch,
+        phase,
+        workflowVars: {
+          ...state.workflowVars,
+          [node.id]: {
+            text: patch.finalText ?? '',
+            toolCalls: patch.pendingToolCalls?.length ?? 0,
+          },
+        },
+      };
+    },
+    tool: async (node, state) => {
+      const toolName = String(node.config?.toolName ?? '').trim();
+      let calls = state.pendingToolCalls as ChatToolCall[];
+      if (calls.length === 0 && toolName) {
+        let args: Record<string, unknown> = {};
+        try {
+          args = JSON.parse(interpolateTemplate(String(node.config?.args ?? '{}'), state)) as Record<
+            string,
+            unknown
+          >;
+        } catch {
+          args = {};
+        }
+        calls = [
+          {
+            id: `workflow:${node.id}:${Date.now()}`,
+            type: 'function',
+            function: { name: toolName, arguments: JSON.stringify(args) },
+          } as unknown as ChatToolCall,
+        ];
+      }
+      if (calls.length === 0) {
+        return { phase: 'next' as const, workflowVars: state.workflowVars };
+      }
+
+      let current: AgentState = state;
+      for (const call of calls) {
+        const patch = await actNode({ ...current, pendingToolCalls: [call] });
+        current = { ...current, ...patch } as AgentState;
+      }
+      const observations = current.toolObservationBuffer as { content?: string }[];
+      const last = observations[observations.length - 1];
+      return {
+        ...current,
+        pendingToolCalls: [],
+        phase: 'next' as const,
+        workflowVars: {
+          ...state.workflowVars,
+          [node.id]: { result: last?.content ?? '' },
+        },
+      };
+    },
     condition: (node, state) => ({
       phase: evaluateExpression(String(node.config?.expression ?? 'true'), state)
         ? ('true' as const)
         : ('false' as const),
     }),
-    loop: (node, state) => {
-      const key = `__loop_${node.id}`;
-      const current = Number(state.workflowVars?.[key] ?? 0) + 1;
-      const maxIterations = Math.max(1, Number(node.config?.maxIterations ?? 1));
-      const until = String(node.config?.untilExpression ?? '');
-      const exit = until ? evaluateExpression(until, state) : current >= maxIterations;
+    template: (node, state) => {
+      const text = interpolateTemplate(String(node.config?.template ?? ''), state);
+      const key = String(node.config?.outputKey ?? node.id);
       return {
-        workflowVars: { ...state.workflowVars, [key]: current },
-        phase: exit ? ('exit' as const) : ('loop' as const),
+        phase: 'next' as const,
+        workflowVars: { ...state.workflowVars, [key]: { text } },
       };
+    },
+    assigner: (node, state) => {
+      let assignments: { key: string; value: unknown }[] = [];
+      try {
+        assignments = JSON.parse(
+          interpolateTemplate(String(node.config?.assignments ?? '[]'), state),
+        ) as { key: string; value: unknown }[];
+      } catch {
+        assignments = [];
+      }
+      const vars = { ...state.workflowVars };
+      for (const item of assignments) {
+        if (item && item.key) vars[item.key] = item.value;
+      }
+      return { phase: 'next' as const, workflowVars: vars };
+    },
+    loop_start: (node, state) => {
+      const decision = loopDecision(node, state);
+      return { phase: decision.phase, workflowVars: decision.vars };
+    },
+    loop_end: (_node, state) => ({ phase: 'loop' as const, workflowVars: state.workflowVars }),
+    answer: (node, state) => ({
+      phase: 'next' as const,
+      finalText: interpolateTemplate(String(node.config?.answer ?? ''), state),
+    }),
+    think: (_node, state) => thinkNode(state),
+    act: (_node, state) => actNode(state),
+    observe: (_node, state) => observeNode(state),
+    reflect: (_node, state) => reflectNode(state),
+    finalize: (_node, state) => finalizeNode(state),
+    loop: (node, state) => {
+      const decision = loopDecision(node, state);
+      return { phase: decision.phase, workflowVars: decision.vars };
     },
     end: () => ({ phase: 'end' as const }),
   };
@@ -2683,9 +2791,14 @@ async function run(job: DiscussionWorkerJob, slot: SlotState): Promise<void> {
       phase: 'start',
     };
 
-    await graph.invoke(initialState, {
+    const finalState = (await graph.invoke(initialState, {
       recursionLimit: maxRounds * 4 + maxToolCalls * 4 + finalizationAttempts * 2 + 20,
-    });
+    })) as AgentState;
+    if (slot.status === 'running') {
+      slot.resultText = String(finalState.finalText ?? '').trim();
+      slot.status = 'done';
+      maybeRelease(slot);
+    }
   } catch (err) {
     if (slot.status === 'done' || slot.status === 'error') return;
     slot.error = err instanceof Error ? err.message : String(err);

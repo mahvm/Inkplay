@@ -19,9 +19,10 @@ import {
   type Node,
   type NodeProps,
 } from '@xyflow/react';
-import type {
-  AgentWorkflowDsl,
-  AgentWorkflowNodeType,
+import {
+  WORKFLOW_NODE_REGISTRY,
+  type AgentWorkflowDsl,
+  type AgentWorkflowNodeType,
 } from '@/server/workflow-types';
 
 type Definition = {
@@ -63,31 +64,7 @@ type WorkflowRun = {
   nodes: RunNode[];
 };
 
-const NODE_TYPES: AgentWorkflowNodeType[] = [
-  'start',
-  'think',
-  'act',
-  'observe',
-  'reflect',
-  'condition',
-  'loop',
-  'finalize',
-  'end',
-];
-
-const HANDLES = [
-  'next',
-  'think',
-  'act',
-  'observe',
-  'reflect',
-  'finalize',
-  'end',
-  'true',
-  'false',
-  'loop',
-  'exit',
-];
+const NODE_TYPES = Object.keys(WORKFLOW_NODE_REGISTRY) as AgentWorkflowNodeType[];
 
 function WorkflowNodeCard({ data, selected }: NodeProps<WorkflowFlowNode>) {
   return (
@@ -106,7 +83,15 @@ function WorkflowNodeCard({ data, selected }: NodeProps<WorkflowFlowNode>) {
       {data.description ? (
         <div className="mt-1 max-w-56 truncate text-[10px] text-zinc-400">{data.description}</div>
       ) : null}
-      <Handle type="source" position={Position.Right} id="source" />
+      {WORKFLOW_NODE_REGISTRY[data.nodeType].handles.map((handle, index, list) => (
+        <Handle
+          key={handle}
+          type="source"
+          position={Position.Right}
+          id={handle}
+          style={{ top: `${((index + 1) / (list.length + 1)) * 100}%` }}
+        />
+      ))}
     </div>
   );
 }
@@ -132,10 +117,15 @@ function dslToFlow(dsl: AgentWorkflowDsl): {
     id: edge.id,
     source: edge.source,
     target: edge.target,
-    sourceHandle: 'source',
+    sourceHandle: edge.sourceHandle ?? 'next',
     targetHandle: 'target',
     label: edge.sourceHandle ?? 'next',
-    data: { handle: edge.sourceHandle ?? 'next' },
+    data: {
+      handle: edge.sourceHandle ?? 'next',
+      sourceType: edge.sourceType,
+      targetType: edge.targetType,
+      loopId: edge.loopId,
+    },
   }));
   return { nodes, edges };
 }
@@ -147,7 +137,7 @@ function flowToDsl(
 ): AgentWorkflowDsl {
   return {
     kind: 'agent-workflow',
-    version: 1,
+    version: 3,
     graph: {
       startNodeId,
       nodes: nodes.map((node) => {
@@ -170,8 +160,11 @@ function flowToDsl(
         id: edge.id,
         source: edge.source,
         target: edge.target,
-        sourceHandle: String(edge.data?.handle ?? edge.label ?? 'next'),
+        sourceHandle: String(edge.sourceHandle ?? edge.data?.handle ?? edge.label ?? 'next'),
         targetHandle: 'target',
+        sourceType: edge.data?.sourceType as AgentWorkflowNodeType | undefined,
+        targetType: edge.data?.targetType as AgentWorkflowNodeType | undefined,
+        loopId: edge.data?.loopId ? String(edge.data.loopId) : undefined,
       })),
     },
   };
@@ -218,16 +211,20 @@ export function WorkflowEditor({
           {
             ...connection,
             id: `${connection.source}:${connection.target}:${Date.now()}`,
-            sourceHandle: 'source',
+            sourceHandle: connection.sourceHandle ?? 'next',
             targetHandle: 'target',
-            label: 'next',
-            data: { handle: 'next' },
+            label: connection.sourceHandle ?? 'next',
+            data: {
+              handle: connection.sourceHandle ?? 'next',
+              sourceType: nodes.find((node) => node.id === connection.source)?.data.nodeType,
+              targetType: nodes.find((node) => node.id === connection.target)?.data.nodeType,
+            },
           },
           current,
         ),
       );
     },
-    [setEdges],
+    [nodes, setEdges],
   );
 
   function addNode(type: AgentWorkflowNodeType) {
@@ -248,6 +245,25 @@ export function WorkflowEditor({
       current.map((node) =>
         node.id === selectedId ? { ...node, data: { ...node.data, ...patch } } : node,
       ),
+    );
+  }
+
+  function readNodeConfig(node: WorkflowFlowNode): Record<string, unknown> {
+    try {
+      return JSON.parse(node.data.configJson || '{}') as Record<string, unknown>;
+    } catch {
+      return {};
+    }
+  }
+
+  function patchConfig(key: string, value: unknown) {
+    if (!selectedId) return;
+    setNodes((current) =>
+      current.map((node) => {
+        if (node.id !== selectedId) return node;
+        const config = { ...readNodeConfig(node), [key]: value };
+        return { ...node, data: { ...node.data, configJson: JSON.stringify(config, null, 2) } };
+      }),
     );
   }
 
@@ -358,7 +374,7 @@ export function WorkflowEditor({
               onClick={() => addNode(type)}
               className="rounded border border-dashed border-zinc-300 px-2 py-1 text-[11px] text-zinc-500 dark:border-zinc-700"
             >
-              + {type}
+              + {WORKFLOW_NODE_REGISTRY[type].label}
             </button>
           ))}
         </div>
@@ -371,6 +387,7 @@ export function WorkflowEditor({
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
+            isValidConnection={(connection) => connection.source !== connection.target}
             onNodeClick={(_, node) => setSelectedId(node.id)}
             onPaneClick={() => setSelectedId(null)}
             fitView
@@ -404,13 +421,65 @@ export function WorkflowEditor({
                   rows={2}
                 />
               </label>
+              <div className="border-t border-zinc-200 pt-2 dark:border-zinc-800">
+                <div className="mb-1 text-[10px] uppercase tracking-wide text-zinc-400">
+                  {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].category}
+                </div>
+                {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].fields.map((field) => {
+                  const config = readNodeConfig(selectedNode);
+                  const value = config[field.key];
+                  if (field.type === 'select') {
+                    return (
+                      <label key={field.key} className="mb-2 block text-xs">
+                        {field.label}
+                        <select
+                          value={String(value ?? field.options?.[0] ?? '')}
+                          onChange={(event) => patchConfig(field.key, event.target.value)}
+                          className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                        >
+                          {(field.options ?? []).map((option) => (
+                            <option key={option} value={option}>
+                              {option}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    );
+                  }
+                  if (field.type === 'textarea' || field.type === 'json') {
+                    return (
+                      <label key={field.key} className="mb-2 block text-xs">
+                        {field.label}
+                        <textarea
+                          value={typeof value === 'string' ? value : JSON.stringify(value ?? null, null, 2)}
+                          onChange={(event) => patchConfig(field.key, event.target.value)}
+                          className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                          rows={4}
+                          placeholder={field.placeholder}
+                        />
+                      </label>
+                    );
+                  }
+                  return (
+                    <label key={field.key} className="mb-2 block text-xs">
+                      {field.label}
+                      <input
+                        value={String(value ?? '')}
+                        onChange={(event) => patchConfig(field.key, event.target.value)}
+                        className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                        placeholder={field.placeholder}
+                      />
+                    </label>
+                  );
+                })}
+              </div>
               <label className="block text-xs">
-                配置 JSON
+                原始配置 JSON
                 <textarea
                   value={selectedNode.data.configJson}
                   onChange={(event) => patchNode({ configJson: event.target.value })}
                   className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                  rows={6}
+                  rows={4}
                 />
               </label>
               {selectedNode.id !== startNodeId ? (
@@ -441,7 +510,9 @@ export function WorkflowEditor({
                   onChange={(event) => patchEdge(edge.id, event.target.value)}
                   className="rounded border border-zinc-200 px-1 py-0.5 dark:border-zinc-700 dark:bg-zinc-950"
                 >
-                  {HANDLES.map((handle) => (
+                  {WORKFLOW_NODE_REGISTRY[
+                    nodes.find((node) => node.id === edge.source)?.data.nodeType ?? 'start'
+                  ].handles.map((handle) => (
                     <option key={handle} value={handle}>
                       {handle}
                     </option>

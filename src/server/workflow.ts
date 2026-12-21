@@ -3,6 +3,7 @@ import { getDb, nowIso } from './db.ts';
 import { writeSql, writeSqlBatch, writeSqlInsert } from './db-writer.ts';
 import {
   DEFAULT_AGENT_WORKFLOW,
+  WORKFLOW_NODE_REGISTRY,
   type AgentWorkflowDsl,
   type WorkflowNodeRunEvent,
 } from './workflow-types.ts';
@@ -81,6 +82,24 @@ export function parseWorkflowDsl(value: unknown): AgentWorkflowDsl {
   }
   if (!dsl.graph.nodes.some((node) => node.id === dsl.graph.startNodeId)) {
     throw new Error('工作流起始节点不存在');
+  }
+  const byId = new Map(dsl.graph.nodes.map((node) => [node.id, node]));
+  for (const node of dsl.graph.nodes) {
+    if (!WORKFLOW_NODE_REGISTRY[node.type]) {
+      throw new Error(`不支持的工作流节点类型：${node.type}`);
+    }
+  }
+  for (const edge of dsl.graph.edges) {
+    const source = byId.get(edge.source);
+    const target = byId.get(edge.target);
+    if (!source || !target) throw new Error(`工作流连线引用了不存在的节点：${edge.id}`);
+    const handle = edge.sourceHandle ?? 'next';
+    if (!WORKFLOW_NODE_REGISTRY[source.type].handles.includes(handle)) {
+      throw new Error(`节点 ${source.id} 不支持出口 ${handle}`);
+    }
+    if (source.type !== 'end' && target.type === 'start') {
+      throw new Error(`起始节点不能有入边：${edge.id}`);
+    }
   }
   return dsl;
 }
