@@ -49,6 +49,9 @@ export function WorkspaceShell({
           <Link href="/discussions" className="home-nav">
             剧情讨论
           </Link>
+          <Link href="/workflows" className="home-nav">
+            工作流编排
+          </Link>
         </nav>
 
         <div className="my-5 h-px bg-zinc-200/70 dark:bg-zinc-800/70" />

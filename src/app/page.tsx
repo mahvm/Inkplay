@@ -223,6 +223,7 @@ export default async function Home() {
                 description="选择一个或多个智能体"
               />
               <ToolCard href="/discussions" title="剧情讨论" description="多智能体异源碰撞" />
+              <ToolCard href="/workflows" title="工作流编排" description="图形化配置智能体执行图" />
             </div>
           </section>
         </div>

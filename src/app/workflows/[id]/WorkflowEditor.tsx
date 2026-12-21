@@ -1,0 +1,512 @@
+'use client';
+
+import '@xyflow/react/dist/style.css';
+
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import {
+  addEdge,
+  Background,
+  Controls,
+  Handle,
+  MiniMap,
+  Position,
+  ReactFlow,
+  useEdgesState,
+  useNodesState,
+  type Connection,
+  type Edge,
+  type Node,
+  type NodeProps,
+} from '@xyflow/react';
+import type {
+  AgentWorkflowDsl,
+  AgentWorkflowNodeType,
+} from '@/server/workflow-types';
+
+type Definition = {
+  id: string;
+  name: string;
+  version: number;
+  status: string;
+  dsl: AgentWorkflowDsl;
+};
+
+type AgentOption = { id: string; name: string; workflowId: string | null };
+
+type WorkflowNodeData = {
+  label: string;
+  nodeType: AgentWorkflowNodeType;
+  description: string;
+  configJson: string;
+};
+
+type WorkflowFlowNode = Node<WorkflowNodeData, 'workflow'>;
+
+type RunNode = {
+  nodeId: string;
+  nodeType: string;
+  status: string;
+  durationMs: number;
+  inputJson: string;
+  outputJson: string;
+  error: string | null;
+};
+
+type WorkflowRun = {
+  id: string;
+  sessionId: string;
+  turnNo: number;
+  agentId: string;
+  status: string;
+  startedAt: string;
+  nodes: RunNode[];
+};
+
+const NODE_TYPES: AgentWorkflowNodeType[] = [
+  'think',
+  'act',
+  'observe',
+  'reflect',
+  'finalize',
+  'end',
+];
+
+const HANDLES = ['think', 'act', 'observe', 'reflect', 'finalize', 'end', 'next'];
+
+function WorkflowNodeCard({ data, selected }: NodeProps<WorkflowFlowNode>) {
+  return (
+    <div
+      className={`min-w-40 rounded-lg border px-3 py-2 text-xs shadow-sm ${
+        selected
+          ? 'border-sky-500 bg-sky-50 dark:bg-sky-950/40'
+          : 'border-zinc-300 bg-white dark:border-zinc-700 dark:bg-zinc-900'
+      }`}
+    >
+      <Handle type="target" position={Position.Left} id="target" />
+      <div className="font-medium text-zinc-800 dark:text-zinc-100">{data.label}</div>
+      <div className="mt-0.5 text-[10px] uppercase tracking-wide text-zinc-400">
+        {data.nodeType}
+      </div>
+      {data.description ? (
+        <div className="mt-1 max-w-56 truncate text-[10px] text-zinc-400">{data.description}</div>
+      ) : null}
+      <Handle type="source" position={Position.Right} id="source" />
+    </div>
+  );
+}
+
+const nodeTypes = { workflow: WorkflowNodeCard };
+
+function dslToFlow(dsl: AgentWorkflowDsl): {
+  nodes: WorkflowFlowNode[];
+  edges: Edge[];
+} {
+  const nodes = dsl.graph.nodes.map<WorkflowFlowNode>((node, index) => ({
+    id: node.id,
+    type: 'workflow',
+    position: node.position ?? { x: 80 + index * 210, y: 80 + (index % 2) * 120 },
+    data: {
+      label: node.title ?? node.id,
+      nodeType: node.type,
+      description: node.description ?? '',
+      configJson: JSON.stringify(node.config ?? {}, null, 2),
+    },
+  }));
+  const edges = dsl.graph.edges.map<Edge>((edge) => ({
+    id: edge.id,
+    source: edge.source,
+    target: edge.target,
+    sourceHandle: 'source',
+    targetHandle: 'target',
+    label: edge.sourceHandle ?? 'next',
+    data: { handle: edge.sourceHandle ?? 'next' },
+  }));
+  return { nodes, edges };
+}
+
+function flowToDsl(
+  nodes: WorkflowFlowNode[],
+  edges: Edge[],
+  startNodeId: string,
+): AgentWorkflowDsl {
+  return {
+    kind: 'agent-workflow',
+    version: 1,
+    graph: {
+      startNodeId,
+      nodes: nodes.map((node) => {
+        let config: Record<string, unknown> = {};
+        try {
+          config = JSON.parse(node.data.configJson || '{}') as Record<string, unknown>;
+        } catch {
+          config = {};
+        }
+        return {
+          id: node.id,
+          type: node.data.nodeType,
+          title: node.data.label,
+          description: node.data.description,
+          config,
+          position: node.position,
+        };
+      }),
+      edges: edges.map((edge) => ({
+        id: edge.id,
+        source: edge.source,
+        target: edge.target,
+        sourceHandle: String(edge.data?.handle ?? edge.label ?? 'next'),
+        targetHandle: 'target',
+      })),
+    },
+  };
+}
+
+export function WorkflowEditor({
+  definition,
+  agents,
+}: {
+  definition: Definition;
+  agents: AgentOption[];
+}) {
+  const router = useRouter();
+  const initial = useMemo(() => dslToFlow(definition.dsl), [definition.dsl]);
+  const [name, setName] = useState(definition.name);
+  const [nodes, setNodes, onNodesChange] = useNodesState<WorkflowFlowNode>(initial.nodes);
+  const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>(initial.edges);
+  const [startNodeId, setStartNodeId] = useState(definition.dsl.graph.startNodeId);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState('');
+  const [boundAgentId, setBoundAgentId] = useState(
+    agents.find((agent) => agent.workflowId === definition.id)?.id ?? '',
+  );
+  const [runs, setRuns] = useState<WorkflowRun[]>([]);
+
+  const selectedNode = nodes.find((node) => node.id === selectedId) ?? null;
+
+  const loadRuns = useCallback(async () => {
+    const res = await fetch('/api/workflows/runs');
+    if (!res.ok) return;
+    const data = (await res.json()) as { runs: WorkflowRun[] };
+    setRuns(data.runs);
+  }, []);
+
+  useEffect(() => {
+    void loadRuns();
+  }, [loadRuns]);
+
+  const onConnect = useCallback(
+    (connection: Connection) => {
+      setEdges((current) =>
+        addEdge(
+          {
+            ...connection,
+            id: `${connection.source}:${connection.target}:${Date.now()}`,
+            sourceHandle: 'source',
+            targetHandle: 'target',
+            label: 'next',
+            data: { handle: 'next' },
+          },
+          current,
+        ),
+      );
+    },
+    [setEdges],
+  );
+
+  function addNode(type: AgentWorkflowNodeType) {
+    const id = `${type}_${Date.now().toString(36)}`;
+    const node: WorkflowFlowNode = {
+      id,
+      type: 'workflow',
+      position: { x: 120 + Math.random() * 300, y: 120 + Math.random() * 180 },
+      data: { label: type, nodeType: type, description: '', configJson: '{}' },
+    };
+    setNodes((current) => [...current, node]);
+    if (!startNodeId) setStartNodeId(id);
+  }
+
+  function patchNode(patch: Partial<WorkflowNodeData>) {
+    if (!selectedId) return;
+    setNodes((current) =>
+      current.map((node) =>
+        node.id === selectedId ? { ...node, data: { ...node.data, ...patch } } : node,
+      ),
+    );
+  }
+
+  function deleteNode() {
+    if (!selectedId || selectedId === startNodeId) return;
+    setNodes((current) => current.filter((node) => node.id !== selectedId));
+    setEdges((current) =>
+      current.filter((edge) => edge.source !== selectedId && edge.target !== selectedId),
+    );
+    setSelectedId(null);
+  }
+
+  function patchEdge(edgeId: string, handle: string) {
+    setEdges((current) =>
+      current.map((edge) =>
+        edge.id === edgeId
+          ? { ...edge, label: handle, data: { ...edge.data, handle } }
+          : edge,
+      ),
+    );
+  }
+
+  async function save(publish: boolean): Promise<boolean> {
+    setSaving(true);
+    setMessage('');
+    try {
+      const dsl = flowToDsl(nodes, edges, startNodeId);
+      const res = await fetch(`/api/workflows/${definition.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, dsl }),
+      });
+      if (!res.ok) {
+        setMessage('保存失败');
+        return false;
+      }
+      if (publish) {
+        const published = await fetch(`/api/workflows/${definition.id}`, { method: 'POST' });
+        if (!published.ok) {
+          setMessage('发布失败');
+          return false;
+        }
+      }
+      setMessage(publish ? '已发布' : '已保存草稿');
+      router.refresh();
+      return true;
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function bind() {
+    if (!boundAgentId) return;
+    const res = await fetch(`/api/workflows/${definition.id}/bind`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentId: boundAgentId }),
+    });
+    setMessage(res.ok ? '已绑定智能体' : '绑定失败');
+    router.refresh();
+  }
+
+  return (
+    <div className="grid min-h-[70vh] gap-4 lg:grid-cols-[1fr_320px]">
+      <div className="flex min-h-[70vh] flex-col gap-3 rounded-xl border border-zinc-200 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-900">
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            className="rounded-lg border border-zinc-200 px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+          />
+          <select
+            value={startNodeId}
+            onChange={(event) => setStartNodeId(event.target.value)}
+            className="rounded-lg border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+          >
+            <option value="">选择起始节点</option>
+            {nodes.map((node) => (
+              <option key={node.id} value={node.id}>
+                {node.data.label}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={() => void save(false)}
+            disabled={saving}
+            className="rounded-lg border px-2 py-1 text-xs disabled:opacity-50"
+          >
+            保存草稿
+          </button>
+          <button
+            type="button"
+            onClick={() => void save(true)}
+            disabled={saving}
+            className="rounded-lg bg-zinc-900 px-2 py-1 text-xs text-white disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
+          >
+            保存并发布
+          </button>
+          {message ? <span className="text-xs text-emerald-600">{message}</span> : null}
+        </div>
+
+        <div className="flex flex-wrap gap-1">
+          {NODE_TYPES.map((type) => (
+            <button
+              key={type}
+              type="button"
+              onClick={() => addNode(type)}
+              className="rounded border border-dashed border-zinc-300 px-2 py-1 text-[11px] text-zinc-500 dark:border-zinc-700"
+            >
+              + {type}
+            </button>
+          ))}
+        </div>
+
+        <div className="min-h-[520px] flex-1 rounded-lg border border-zinc-200 dark:border-zinc-800">
+          <ReactFlow
+            nodes={nodes}
+            edges={edges}
+            nodeTypes={nodeTypes}
+            onNodesChange={onNodesChange}
+            onEdgesChange={onEdgesChange}
+            onConnect={onConnect}
+            onNodeClick={(_, node) => setSelectedId(node.id)}
+            onPaneClick={() => setSelectedId(null)}
+            fitView
+          >
+            <Background />
+            <Controls />
+            <MiniMap />
+          </ReactFlow>
+        </div>
+      </div>
+
+      <aside className="space-y-4 rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
+        <section>
+          <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">节点配置</h2>
+          {selectedNode ? (
+            <div className="mt-3 space-y-2">
+              <label className="block text-xs">
+                名称
+                <input
+                  value={selectedNode.data.label}
+                  onChange={(event) => patchNode({ label: event.target.value })}
+                  className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </label>
+              <label className="block text-xs">
+                说明
+                <textarea
+                  value={selectedNode.data.description}
+                  onChange={(event) => patchNode({ description: event.target.value })}
+                  className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                  rows={2}
+                />
+              </label>
+              <label className="block text-xs">
+                配置 JSON
+                <textarea
+                  value={selectedNode.data.configJson}
+                  onChange={(event) => patchNode({ configJson: event.target.value })}
+                  className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                  rows={6}
+                />
+              </label>
+              {selectedNode.id !== startNodeId ? (
+                <button
+                  type="button"
+                  onClick={deleteNode}
+                  className="rounded border border-red-200 px-2 py-1 text-xs text-red-600"
+                >
+                  删除节点
+                </button>
+              ) : null}
+            </div>
+          ) : (
+            <p className="mt-2 text-xs text-zinc-400">点击画布上的节点进行配置。</p>
+          )}
+        </section>
+
+        <section>
+          <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">连线分支</h2>
+          <div className="mt-2 max-h-40 space-y-1 overflow-y-auto">
+            {edges.map((edge) => (
+              <div key={edge.id} className="flex items-center gap-2 text-[11px]">
+                <span className="flex-1 truncate text-zinc-500">
+                  {edge.source} → {edge.target}
+                </span>
+                <select
+                  value={String(edge.data?.handle ?? 'next')}
+                  onChange={(event) => patchEdge(edge.id, event.target.value)}
+                  className="rounded border border-zinc-200 px-1 py-0.5 dark:border-zinc-700 dark:bg-zinc-950"
+                >
+                  {HANDLES.map((handle) => (
+                    <option key={handle} value={handle}>
+                      {handle}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <section>
+          <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">绑定智能体</h2>
+          <div className="mt-2 flex gap-2">
+            <select
+              value={boundAgentId}
+              onChange={(event) => setBoundAgentId(event.target.value)}
+              className="min-w-0 flex-1 rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+            >
+              <option value="">选择智能体</option>
+              {agents.map((agent) => (
+                <option key={agent.id} value={agent.id}>
+                  {agent.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => void bind()}
+              className="rounded border px-2 py-1 text-xs"
+            >
+              绑定
+            </button>
+          </div>
+        </section>
+
+        <section>
+          <div className="flex items-center justify-between">
+            <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">运行轨迹</h2>
+            <button
+              type="button"
+              onClick={() => void loadRuns()}
+              className="text-[11px] text-zinc-400 hover:text-zinc-700"
+            >
+              刷新
+            </button>
+          </div>
+          <div className="mt-2 max-h-96 space-y-2 overflow-y-auto">
+            {runs.length === 0 ? (
+              <p className="text-xs text-zinc-400">还没有运行记录。</p>
+            ) : (
+              runs.map((run) => (
+                <details key={run.id} className="rounded border border-zinc-200 p-2 text-[11px] dark:border-zinc-800">
+                  <summary className="cursor-pointer">
+                    第 {run.turnNo} 轮 · {run.agentId.slice(0, 6)} · {run.status} ·{' '}
+                    {new Date(run.startedAt).toLocaleTimeString('zh-CN')}
+                  </summary>
+                  <div className="mt-2 space-y-1">
+                    {run.nodes.map((node, index) => (
+                      <div key={`${node.nodeId}-${index}`} className="rounded bg-zinc-50 p-1 dark:bg-zinc-950">
+                        <div className="flex justify-between gap-2">
+                          <span>{node.nodeType}</span>
+                          <span className="text-zinc-400">
+                            {node.status} · {node.durationMs}ms
+                          </span>
+                        </div>
+                        {node.error ? <div className="text-red-500">{node.error}</div> : null}
+                        {node.outputJson ? (
+                          <pre className="mt-1 max-h-20 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-400">
+                            {node.outputJson}
+                          </pre>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              ))
+            )}
+          </div>
+        </section>
+      </aside>
+    </div>
+  );
+}

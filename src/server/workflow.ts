@@ -232,3 +232,109 @@ export async function listWorkflowDefinitions(): Promise<
     updatedAt: row.updated_at,
   }));
 }
+
+export async function listAgentsWithWorkflow(): Promise<
+  { id: string; name: string; workflowId: string | null }[]
+> {
+  ensureWorkflowTables();
+  const rows = getDb()
+    .prepare('SELECT id, name, workflow_id FROM agent_setting ORDER BY created_at, id')
+    .all() as { id: string; name: string; workflow_id: string | null }[];
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    workflowId: row.workflow_id ?? null,
+  }));
+}
+
+export async function getWorkflowDefinition(id: string): Promise<{
+  id: string;
+  name: string;
+  version: number;
+  status: string;
+  dsl: AgentWorkflowDsl;
+} | null> {
+  ensureWorkflowTables();
+  const row = getDb()
+    .prepare('SELECT id, name, version, status, dsl_json FROM workflow_definitions WHERE id = ?')
+    .get(id) as
+    | { id: string; name: string; version: number; status: string; dsl_json: string }
+    | undefined;
+  if (!row) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    version: row.version,
+    status: row.status,
+    dsl: parseWorkflowDsl(JSON.parse(row.dsl_json)),
+  };
+}
+
+export async function listWorkflowRuns(): Promise<
+  {
+    id: string;
+    sessionId: string;
+    turnNo: number;
+    agentId: string;
+    status: string;
+    startedAt: string;
+    nodes: {
+      nodeId: string;
+      nodeType: string;
+      status: string;
+      durationMs: number;
+      inputJson: string;
+      outputJson: string;
+      error: string | null;
+    }[];
+  }[]
+> {
+  ensureWorkflowTables();
+  const runs = getDb()
+    .prepare(
+      `SELECT id, session_id, turn_no, agent_id, status, started_at
+         FROM workflow_runs
+        ORDER BY rowid DESC
+        LIMIT 50`,
+    )
+    .all() as {
+    id: string;
+    session_id: string;
+    turn_no: number;
+    agent_id: string;
+    status: string;
+    started_at: string;
+  }[];
+
+  const nodeStmt = getDb().prepare(
+    `SELECT node_id, node_type, status, duration_ms, input_json, output_json, error
+       FROM workflow_node_runs
+      WHERE run_id = ?
+      ORDER BY id ASC`,
+  );
+  return runs.map((run) => ({
+    id: run.id,
+    sessionId: run.session_id,
+    turnNo: run.turn_no,
+    agentId: run.agent_id,
+    status: run.status,
+    startedAt: run.started_at,
+    nodes: (nodeStmt.all(run.id) as {
+      node_id: string;
+      node_type: string;
+      status: string;
+      duration_ms: number;
+      input_json: string;
+      output_json: string;
+      error: string | null;
+    }[]).map((node) => ({
+      nodeId: node.node_id,
+      nodeType: node.node_type,
+      status: node.status,
+      durationMs: node.duration_ms,
+      inputJson: node.input_json,
+      outputJson: node.output_json,
+      error: node.error,
+    })),
+  }));
+}
