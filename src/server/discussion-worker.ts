@@ -1977,8 +1977,8 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       }
     }
 
-    if (slot.leased) endLease(slot, 'yielded', { keepSlot: true });
     slot.awaitingTool = true;
+    if (slot.leased) endLease(slot, 'yielded', { keepSlot: true });
     emitToolProgress({
       slot,
       phase: 'start',

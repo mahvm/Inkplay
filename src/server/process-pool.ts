@@ -635,12 +635,14 @@ class DiscussionProcessPool {
 
         if (result.warning) {
           await safeHandler(() => handlers.onWarning?.(job.id, result.warning!));
+          progressed = true;
         }
 
         if (result.exchangeEvents.length > 0) {
           await safeHandler(() =>
             handlers.onExchangeEvents?.(job.id, result.exchangeEvents),
           );
+          progressed = true;
         }
 
         let ended: LeaseEnd | null = null;
@@ -658,6 +660,7 @@ class DiscussionProcessPool {
                   job.emitted.push(chunk.text);
                 }
                 job.cursor += 1;
+                progressed = true;
               },
               signal,
             );
@@ -675,10 +678,12 @@ class DiscussionProcessPool {
 
         if (result.toolEvents.length > 0) {
           await safeHandler(() => handlers.onToolEvents?.(job.id, result.toolEvents));
+          progressed = true;
         }
 
         if (result.lifecycleEvents.length > 0) {
           await safeHandler(() => handlers.onLifecycleEvents?.(job.id, result.lifecycleEvents));
+          progressed = true;
         }
 
         if (ended) {
@@ -686,25 +691,28 @@ class DiscussionProcessPool {
 
           if (ended.warning) {
             await safeHandler(() => handlers.onWarning?.(job.id, ended.warning!));
+            progressed = true;
           }
 
           if (ended.exchangeEvents.length > 0) {
             await safeHandler(() =>
               handlers.onExchangeEvents?.(job.id, ended.exchangeEvents),
             );
+            progressed = true;
           }
 
           if (ended.toolEvents.length > 0) {
             await safeHandler(() => handlers.onToolEvents?.(job.id, ended.toolEvents));
+            progressed = true;
           }
 
           if (ended.lifecycleEvents.length > 0) {
             await safeHandler(() => handlers.onLifecycleEvents?.(job.id, ended.lifecycleEvents));
+            progressed = true;
           }
 
           if (ended.status === 'yielded') {
             sliceCursor = (active.findIndex((item) => item.job.id === job.id) + 1) % active.length;
-            progressed = true;
             break;
           }
 
@@ -726,7 +734,6 @@ class DiscussionProcessPool {
 
         if (result.awaitingTool) {
           sliceCursor = (active.findIndex((item) => item.job.id === job.id) + 1) % active.length;
-          progressed = true;
           break;
         }
 
