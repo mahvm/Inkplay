@@ -4,7 +4,6 @@ import type { DiscussionWorkerJob } from './discussion-worker.ts';
 import {
   appendAgentExchangeMessage,
   appendAgentMessageHistory,
-  appendMemberStateEvent,
   appendMessage,
   appendSystemNotice,
   agentSettings,
@@ -162,24 +161,14 @@ async function prepareRound(
 
   // 用户点名：本轮优先回复；被静音的点名直接取消
   const userMentions = parseAgentMentions(userContent, members);
+  const userMentionTargets = Array.from(
+    new Set([...targetAgentIds, ...userMentions]),
+  ).filter((id) => byId.has(id));
   const mutedUserMentions: string[] = [];
 
   for (const agentId of userMentions) {
     const member = byId.get(agentId);
-    if (!member) continue;
-
-    if (member.muted) {
-      mutedUserMentions.push(member.agent.name);
-      continue;
-    }
-
-    await appendMemberStateEvent({
-      sessionId,
-      agentId,
-      turnNo: roundNo,
-      eventType: 'mentioned_by',
-      fromUser: true,
-    });
+    if (member?.muted) mutedUserMentions.push(member.agent.name);
   }
 
   if (mutedUserMentions.length > 0) {
@@ -194,6 +183,7 @@ async function prepareRound(
     agentId: null,
     role: 'user',
     content: userContent,
+    mentions: userMentionTargets,
   });
 
   // 上一轮成员之间的点名：本轮生效（从成员状态事件推导）
@@ -209,19 +199,9 @@ async function prepareRound(
     const list = pendingByTarget.get(mention.toAgentId) ?? [];
     list.push(sourceName);
     pendingByTarget.set(mention.toAgentId, list);
-
-    await appendMemberStateEvent({
-      sessionId,
-      agentId: mention.toAgentId,
-      turnNo: roundNo,
-      eventType: 'mentioned_by',
-      fromAgentIds: [mention.fromAgentId],
-    });
   }
 
-  const explicitTargets = Array.from(
-    new Set([...targetAgentIds, ...userMentions]),
-  ).filter((id) => byId.has(id) && !byId.get(id)?.muted);
+  const explicitTargets = userMentionTargets.filter((id) => !byId.get(id)?.muted);
 
   const speakers =
     explicitTargets.length > 0
@@ -569,28 +549,10 @@ async function runDiscussionRoundStreamLocked(
       status: 'done',
       createdAt: new Date().toISOString(),
       agentName: member.agent.name,
+      mentions,
     });
     emit({ type: 'agent_done', messageId, content, mentions });
     await setMemberStatus(sessionId, member.agent.id, context.roundNo, 'done');
-
-    if (mentions.length > 0) {
-      await appendMemberStateEvent({
-        sessionId,
-        agentId: member.agent.id,
-        turnNo: context.roundNo,
-        eventType: 'mentions',
-        toAgentIds: mentions,
-      });
-      for (const targetId of mentions) {
-        await appendMemberStateEvent({
-          sessionId,
-          agentId: targetId,
-          turnNo: context.roundNo,
-          eventType: 'mentioned_by',
-          fromAgentIds: [member.agent.id],
-        });
-      }
-    }
   }
 
   async function finalizeError(jobId: string, errorText: string): Promise<void> {
