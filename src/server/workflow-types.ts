@@ -16,6 +16,11 @@ export type AgentWorkflowNodeType =
   | 'condition'
   | 'template'
   | 'assigner'
+  | 'knowledge_retrieval'
+  | 'http_request'
+  | 'question_classifier'
+  | 'parameter_extractor'
+  | 'code'
   | 'loop_start'
   | 'loop_end'
   | 'end'
@@ -162,6 +167,66 @@ export const WORKFLOW_NODE_REGISTRY: Record<
       { key: 'assignments', label: '赋值（JSON 数组）', type: 'json', placeholder: '[{"key":"x","value":1}]' },
     ],
   },
+  knowledge_retrieval: {
+    label: '资料检索',
+    category: '工具',
+    description: '检索智能体私有资料。',
+    handles: ['next'],
+    outputs: [{ key: 'result', label: '检索结果', type: 'string' }],
+    fields: [
+      { key: 'query', label: '查询词模板', type: 'textarea', placeholder: '{{state.question}}' },
+      { key: 'limit', label: '结果条数', type: 'text' },
+    ],
+  },
+  http_request: {
+    label: 'HTTP 请求',
+    category: '工具',
+    description: '调用外部 HTTP 接口。',
+    handles: ['next'],
+    outputs: [{ key: 'result', label: '响应文本', type: 'string' }],
+    fields: [
+      { key: 'method', label: '方法', type: 'select', options: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] },
+      { key: 'url', label: 'URL', type: 'text' },
+      { key: 'headers', label: '请求头（JSON）', type: 'json', placeholder: '{}' },
+      { key: 'body', label: '请求体', type: 'textarea' },
+    ],
+  },
+  question_classifier: {
+    label: '问题分类',
+    category: '逻辑',
+    description: '按关键词把问题分到不同分支。',
+    handles: ['matched', 'default'],
+    outputs: [
+      { key: 'class', label: '命中的分类', type: 'string' },
+      { key: 'question', label: '问题文本', type: 'string' },
+    ],
+    fields: [
+      { key: 'query', label: '问题模板', type: 'textarea', placeholder: '{{state.question}}' },
+      { key: 'classes', label: '分类规则（JSON）', type: 'json', placeholder: '[{"id":"plot","keywords":["剧情","角色"]}]' },
+    ],
+  },
+  parameter_extractor: {
+    label: '参数提取',
+    category: '逻辑',
+    description: '用正则从问题中提取参数。',
+    handles: ['next'],
+    outputs: [],
+    fields: [
+      { key: 'query', label: '问题模板', type: 'textarea', placeholder: '{{state.question}}' },
+      { key: 'parameters', label: '参数规则（JSON）', type: 'json', placeholder: '[{"key":"name","pattern":"(.+)"}]' },
+    ],
+  },
+  code: {
+    label: '文本处理',
+    category: '变量',
+    description: '安全地做模板插值，不执行任意 JavaScript。',
+    handles: ['next'],
+    outputs: [{ key: 'result', label: '处理结果', type: 'string' }],
+    fields: [
+      { key: 'template', label: '模板', type: 'textarea' },
+      { key: 'outputKey', label: '输出变量名', type: 'text' },
+    ],
+  },
   loop_start: {
     label: '循环开始',
     category: '逻辑',
@@ -171,6 +236,7 @@ export const WORKFLOW_NODE_REGISTRY: Record<
     fields: [
       { key: 'maxIterations', label: '最大次数', type: 'text' },
       { key: 'untilExpression', label: '退出条件', type: 'text' },
+      { key: 'iteratorExpression', label: '循环项表达式', type: 'text', placeholder: 'vars.items' },
     ],
   },
   loop_end: {
@@ -256,16 +322,23 @@ export const DEFAULT_AGENT_WORKFLOW: AgentWorkflowDsl = {
     startNodeId: 'start',
     nodes: [
       { id: 'start', type: 'start', title: '开始' },
-      { id: 'llm', type: 'llm', title: '模型调用' },
+      { id: 'llm', type: 'llm', title: '模型调用', config: { toolChoice: 'auto' } },
       { id: 'tool', type: 'tool', title: '工具执行' },
-      { id: 'condition', type: 'condition', title: '是否已有最终答复' },
+      { id: 'final_llm', type: 'llm', title: '最终回答', config: { toolChoice: 'none' } },
+      {
+        id: 'condition',
+        type: 'condition',
+        title: '是否已有最终答复',
+        config: { expression: 'state.finalText != ""' },
+      },
       { id: 'end', type: 'end', title: '结束' },
     ],
     edges: [
       { id: 'start:llm', source: 'start', target: 'llm', sourceHandle: 'next' },
       { id: 'llm:tool', source: 'llm', target: 'tool', sourceHandle: 'act' },
-      { id: 'tool:llm', source: 'tool', target: 'llm', sourceHandle: 'next' },
       { id: 'llm:condition', source: 'llm', target: 'condition', sourceHandle: 'next' },
+      { id: 'tool:final_llm', source: 'tool', target: 'final_llm', sourceHandle: 'next' },
+      { id: 'final_llm:condition', source: 'final_llm', target: 'condition', sourceHandle: 'next' },
       { id: 'condition:end', source: 'condition', target: 'end', sourceHandle: 'true' },
       { id: 'condition:finish', source: 'condition', target: 'end', sourceHandle: 'false' },
     ],

@@ -5,6 +5,7 @@ import {
   DEFAULT_AGENT_WORKFLOW,
   WORKFLOW_NODE_REGISTRY,
   type AgentWorkflowDsl,
+  type AgentWorkflowNodeType,
   type WorkflowNodeRunEvent,
 } from './workflow-types.ts';
 
@@ -70,7 +71,74 @@ export function ensureWorkflowTables(): void {
       ON workflow_node_runs (run_id, id);
   `);
 
+  const nodeRunColumns = db.prepare('PRAGMA table_info(workflow_node_runs)').all() as {
+    name: string;
+  }[];
+  if (!nodeRunColumns.some((column) => column.name === 'branch')) {
+    db.exec('ALTER TABLE workflow_node_runs ADD COLUMN branch TEXT');
+  }
+
   ensured = true;
+}
+
+export function validateWorkflowDsl(dsl: AgentWorkflowDsl): string[] {
+  const errors: string[] = [];
+  const ids = dsl.graph.nodes.map((node) => node.id);
+  if (new Set(ids).size !== ids.length) errors.push('存在重复的节点编号');
+
+  const byId = new Map(dsl.graph.nodes.map((node) => [node.id, node]));
+  const requiredFields: Partial<Record<AgentWorkflowNodeType, string[]>> = {
+    llm: ['toolChoice'],
+    knowledge_retrieval: ['query'],
+    http_request: ['method', 'url'],
+    question_classifier: ['classes'],
+    loop_start: ['maxIterations'],
+  };
+  for (const node of dsl.graph.nodes) {
+    for (const field of requiredFields[node.type] ?? []) {
+      const value = node.config?.[field];
+      if (value === undefined || value === null || String(value).trim() === '') {
+        errors.push(`节点 ${node.id} 缺少配置：${field}`);
+      }
+    }
+  }
+
+  const reachable = new Set<string>([dsl.graph.startNodeId]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const edge of dsl.graph.edges) {
+      if (reachable.has(edge.source) && !reachable.has(edge.target)) {
+        reachable.add(edge.target);
+        changed = true;
+      }
+    }
+  }
+  for (const node of dsl.graph.nodes) {
+    if (!reachable.has(node.id)) errors.push(`节点 ${node.id} 无法从起始节点到达`);
+  }
+
+  const isLoopBack = (edge: { source: string; target: string }): boolean => {
+    const source = byId.get(edge.source);
+    const target = byId.get(edge.target);
+    return source?.type === 'loop_end' || target?.type === 'loop_start';
+  };
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const detectCycle = (id: string): boolean => {
+    if (visiting.has(id)) return true;
+    if (visited.has(id)) return false;
+    visiting.add(id);
+    for (const edge of dsl.graph.edges.filter((item) => item.source === id && !isLoopBack(item))) {
+      if (detectCycle(edge.target)) return true;
+    }
+    visiting.delete(id);
+    visited.add(id);
+    return false;
+  };
+  if (detectCycle(dsl.graph.startNodeId)) errors.push('工作流存在非法环，循环只能通过 loop_start / loop_end 表达');
+
+  return errors;
 }
 
 export function parseWorkflowDsl(value: unknown): AgentWorkflowDsl {
@@ -100,6 +168,10 @@ export function parseWorkflowDsl(value: unknown): AgentWorkflowDsl {
     if (source.type !== 'end' && target.type === 'start') {
       throw new Error(`起始节点不能有入边：${edge.id}`);
     }
+  }
+  if (dsl.version >= 3) {
+    const errors = validateWorkflowDsl(dsl);
+    if (errors.length > 0) throw new Error(errors.join('；'));
   }
   return dsl;
 }
@@ -162,8 +234,8 @@ export async function recordWorkflowNodeRun(event: WorkflowNodeRunEvent): Promis
   const now = nowIso();
   await writeSqlInsert(
     `INSERT INTO workflow_node_runs
-       (run_id, node_id, node_type, status, input_json, output_json, error, duration_ms, started_at, ended_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (run_id, node_id, node_type, status, input_json, output_json, error, duration_ms, branch, started_at, ended_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       event.runId,
       event.nodeId,
@@ -173,6 +245,7 @@ export async function recordWorkflowNodeRun(event: WorkflowNodeRunEvent): Promis
       event.output ?? '{}',
       event.error ?? null,
       event.durationMs,
+      event.branch ?? null,
       now,
       now,
     ],
@@ -305,6 +378,7 @@ export async function listWorkflowRuns(): Promise<
       inputJson: string;
       outputJson: string;
       error: string | null;
+      branch: string | null;
     }[];
   }[]
 > {
@@ -326,7 +400,7 @@ export async function listWorkflowRuns(): Promise<
   }[];
 
   const nodeStmt = getDb().prepare(
-    `SELECT node_id, node_type, status, duration_ms, input_json, output_json, error
+    `SELECT node_id, node_type, status, duration_ms, input_json, output_json, error, branch
        FROM workflow_node_runs
       WHERE run_id = ?
       ORDER BY id ASC`,
@@ -346,6 +420,7 @@ export async function listWorkflowRuns(): Promise<
       input_json: string;
       output_json: string;
       error: string | null;
+      branch: string | null;
     }[]).map((node) => ({
       nodeId: node.node_id,
       nodeType: node.node_type,
@@ -354,6 +429,7 @@ export async function listWorkflowRuns(): Promise<
       inputJson: node.input_json,
       outputJson: node.output_json,
       error: node.error,
+      branch: node.branch,
     })),
   }));
 }

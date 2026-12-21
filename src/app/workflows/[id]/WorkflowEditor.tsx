@@ -40,6 +40,7 @@ type WorkflowNodeData = {
   nodeType: AgentWorkflowNodeType;
   description: string;
   configJson: string;
+  runtimeStatus?: string;
 };
 
 type WorkflowFlowNode = Node<WorkflowNodeData, 'workflow'>;
@@ -52,6 +53,7 @@ type RunNode = {
   inputJson: string;
   outputJson: string;
   error: string | null;
+  branch: string | null;
 };
 
 type WorkflowRun = {
@@ -70,9 +72,15 @@ function WorkflowNodeCard({ data, selected }: NodeProps<WorkflowFlowNode>) {
   return (
     <div
       className={`min-w-40 rounded-lg border px-3 py-2 text-xs shadow-sm ${
-        selected
-          ? 'border-sky-500 bg-sky-50 dark:bg-sky-950/40'
-          : 'border-zinc-300 bg-white dark:border-zinc-700 dark:bg-zinc-900'
+        data.runtimeStatus === 'running'
+          ? 'border-amber-400 bg-amber-50 dark:bg-amber-950/30'
+          : data.runtimeStatus === 'error'
+            ? 'border-red-400 bg-red-50 dark:bg-red-950/30'
+            : data.runtimeStatus === 'done'
+              ? 'border-emerald-400 bg-emerald-50 dark:bg-emerald-950/30'
+              : selected
+                ? 'border-sky-500 bg-sky-50 dark:bg-sky-950/40'
+                : 'border-zinc-300 bg-white dark:border-zinc-700 dark:bg-zinc-900'
       }`}
     >
       <Handle type="target" position={Position.Left} id="target" />
@@ -192,6 +200,19 @@ export function WorkflowEditor({
   const [runs, setRuns] = useState<WorkflowRun[]>([]);
 
   const selectedNode = nodes.find((node) => node.id === selectedId) ?? null;
+  const nodeStatusById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const node of runs[0]?.nodes ?? []) map.set(node.nodeId, node.status);
+    return map;
+  }, [runs]);
+  const flowNodes = useMemo(
+    () =>
+      nodes.map((node) => ({
+        ...node,
+        data: { ...node.data, runtimeStatus: nodeStatusById.get(node.id) },
+      })),
+    [nodes, nodeStatusById],
+  );
 
   const loadRuns = useCallback(async () => {
     const res = await fetch('/api/workflows/runs');
@@ -256,6 +277,43 @@ export function WorkflowEditor({
     }
   }
 
+  function upstreamVariables(nodeId: string): { ref: string; label: string }[] {
+    const upstream = new Set<string>();
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const edge of edges) {
+        if (edge.target === nodeId && !upstream.has(edge.source)) {
+          upstream.add(edge.source);
+          changed = true;
+        }
+      }
+      for (const id of [...upstream]) {
+        for (const edge of edges) {
+          if (edge.target === id && !upstream.has(edge.source)) {
+            upstream.add(edge.source);
+            changed = true;
+          }
+        }
+      }
+    }
+    const variables = [
+      { ref: 'state.question', label: '用户问题' },
+      { ref: 'state.history', label: '历史记录' },
+    ];
+    for (const id of upstream) {
+      const node = nodes.find((candidate) => candidate.id === id);
+      if (!node) continue;
+      for (const output of WORKFLOW_NODE_REGISTRY[node.data.nodeType].outputs) {
+        variables.push({
+          ref: `${id}.${output.key}`,
+          label: `${node.data.label} · ${output.label}`,
+        });
+      }
+    }
+    return variables;
+  }
+
   function patchConfig(key: string, value: unknown) {
     if (!selectedId) return;
     setNodes((current) =>
@@ -297,7 +355,8 @@ export function WorkflowEditor({
         body: JSON.stringify({ name, dsl }),
       });
       if (!res.ok) {
-        setMessage('保存失败');
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        setMessage(data.error ?? '保存失败');
         return false;
       }
       if (publish) {
@@ -381,7 +440,7 @@ export function WorkflowEditor({
 
         <div className="min-h-[520px] flex-1 rounded-lg border border-zinc-200 dark:border-zinc-800">
           <ReactFlow
-            nodes={nodes}
+            nodes={flowNodes}
             edges={edges}
             nodeTypes={nodeTypes}
             onNodesChange={onNodesChange}
@@ -472,6 +531,24 @@ export function WorkflowEditor({
                     </label>
                   );
                 })}
+              </div>
+              <div className="rounded border border-zinc-200 p-2 dark:border-zinc-800">
+                <div className="mb-1 text-[10px] uppercase tracking-wide text-zinc-400">
+                  可引用变量（点击复制）
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {upstreamVariables(selectedNode.id).map((variable) => (
+                    <button
+                      key={variable.ref}
+                      type="button"
+                      title={variable.label}
+                      onClick={() => void navigator.clipboard.writeText(`{{${variable.ref}}}`)}
+                      className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300"
+                    >
+                      {variable.ref}
+                    </button>
+                  ))}
+                </div>
               </div>
               <label className="block text-xs">
                 原始配置 JSON
@@ -576,9 +653,15 @@ export function WorkflowEditor({
                           <span>{node.nodeType}</span>
                           <span className="text-zinc-400">
                             {node.status} · {node.durationMs}ms
+                            {node.branch ? ` · ${node.branch}` : ''}
                           </span>
                         </div>
                         {node.error ? <div className="text-red-500">{node.error}</div> : null}
+                        {node.inputJson && node.inputJson !== '{}' ? (
+                          <pre className="mt-1 max-h-16 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-400">
+                            输入 {node.inputJson}
+                          </pre>
+                        ) : null}
                         {node.outputJson ? (
                           <pre className="mt-1 max-h-20 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-400">
                             {node.outputJson}

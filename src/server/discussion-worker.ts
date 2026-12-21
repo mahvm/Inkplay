@@ -1278,6 +1278,8 @@ const AgentStateSchema = z.object({
     'exit',
     'true',
     'false',
+    'matched',
+    'default',
     'finalize',
     'end',
   ]),
@@ -1608,7 +1610,10 @@ function buildAgentGraph(deps: AgentGraphDeps) {
         : '私有证据账本为空；不得声称有外部证据。',
     ].join('\n');
 
-  const thinkNode = async (state: AgentState): Promise<Partial<AgentState>> => {
+  const thinkNode = async (
+    state: AgentState,
+    options?: { tools?: ChatToolDefinition[]; toolChoice?: 'auto' | 'none' | 'required' },
+  ): Promise<Partial<AgentState>> => {
     if (slot.status !== 'running' || controller.signal.aborted) return { phase: 'end' };
     if (state.step >= maxRounds) {
       return {
@@ -1635,8 +1640,8 @@ function buildAgentGraph(deps: AgentGraphDeps) {
         messages: callTurns,
         signal: controller.signal,
         disableThinking: job.disableThinking,
-        tools,
-        toolChoice: 'auto',
+        tools: options?.tools ?? tools,
+        toolChoice: options?.toolChoice ?? 'auto',
         context: {
           scene: 'discussion',
           agentId: job.agent.id,
@@ -2474,11 +2479,20 @@ function buildAgentGraph(deps: AgentGraphDeps) {
   const loopDecision = (node: AgentWorkflowNode, state: AgentState) => {
     const key = `__loop_${node.id}`;
     const current = Number(state.workflowVars?.[key] ?? 0) + 1;
-    const maxIterations = Math.max(1, Number(node.config?.maxIterations ?? 1));
+    const maxIterations = Math.max(1, Math.min(100, Number(node.config?.maxIterations ?? 1)));
     const until = String(node.config?.untilExpression ?? '');
+    const iteratorExpression = String(node.config?.iteratorExpression ?? '');
+    const item = iteratorExpression
+      ? readExpressionPath(state.workflowVars, iteratorExpression.replace(/^vars\./, ''))
+      : undefined;
     const exit = until ? evaluateExpression(until, state) : current >= maxIterations;
     return {
-      vars: { ...state.workflowVars, [key]: current, [`${node.id}.index`]: current },
+      vars: {
+        ...state.workflowVars,
+        [key]: current,
+        [`${node.id}.index`]: current,
+        [`${node.id}.item`]: item,
+      },
       phase: exit ? ('exit' as const) : ('loop' as const),
     };
   };
@@ -2490,7 +2504,14 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       const turns = prompt
         ? [...state.turns, { role: 'system', content: prompt } as (typeof state.turns)[number]]
         : state.turns;
-      const patch = await thinkNode({ ...state, turns });
+      const toolChoice = String(node.config?.toolChoice ?? 'auto') as 'auto' | 'none' | 'required';
+      const patch = await thinkNode(
+        { ...state, turns },
+        {
+          toolChoice,
+          tools: toolChoice === 'none' ? [] : tools,
+        },
+      );
       const phase = patch.phase === 'act' ? ('act' as const) : ('next' as const);
       return {
         ...patch,
@@ -2574,6 +2595,99 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       }
       return { phase: 'next' as const, workflowVars: vars };
     },
+    knowledge_retrieval: async (node, state) => {
+      const tool = toolByName.get('search_worker_files');
+      if (!tool) throw new Error('资料检索工具不可用');
+      const query = interpolateTemplate(String(node.config?.query ?? '{{state.question}}'), state);
+      const result = await tool.execute({
+        args: { query },
+        signal: controller.signal,
+        toolCallId: `workflow:${node.id}`,
+        evidence: state.evidenceLedger as DiscussionEvidence[],
+      });
+      return {
+        phase: 'next' as const,
+        workflowVars: { ...state.workflowVars, [node.id]: { result: result.content } },
+      };
+    },
+    http_request: async (node, state) => {
+      let headers: Record<string, string> = {};
+      try {
+        headers = JSON.parse(interpolateTemplate(String(node.config?.headers ?? '{}'), state)) as Record<
+          string,
+          string
+        >;
+      } catch {
+        headers = {};
+      }
+      const method = String(node.config?.method ?? 'GET').toUpperCase();
+      const url = interpolateTemplate(String(node.config?.url ?? ''), state);
+      const body = interpolateTemplate(String(node.config?.body ?? ''), state);
+      const res = await fetch(url, {
+        method,
+        headers,
+        body: method === 'GET' || method === 'DELETE' ? undefined : body,
+        signal: controller.signal,
+      });
+      const text = await res.text();
+      return {
+        phase: 'next' as const,
+        workflowVars: {
+          ...state.workflowVars,
+          [node.id]: { result: text, status: res.status },
+        },
+      };
+    },
+    question_classifier: (node, state) => {
+      const query = interpolateTemplate(String(node.config?.query ?? '{{state.question}}'), state);
+      let classes: { id: string; keywords?: string[] }[] = [];
+      try {
+        classes = JSON.parse(
+          interpolateTemplate(String(node.config?.classes ?? '[]'), state),
+        ) as { id: string; keywords?: string[] }[];
+      } catch {
+        classes = [];
+      }
+      const matched = classes.find((item) =>
+        (item.keywords ?? []).some((keyword) => query.includes(keyword)),
+      );
+      return {
+        phase: matched ? ('matched' as const) : ('default' as const),
+        workflowVars: {
+          ...state.workflowVars,
+          [node.id]: { class: matched?.id ?? 'default', question: query },
+        },
+      };
+    },
+    parameter_extractor: (node, state) => {
+      const query = interpolateTemplate(String(node.config?.query ?? '{{state.question}}'), state);
+      let parameters: { key: string; pattern: string }[] = [];
+      try {
+        parameters = JSON.parse(
+          interpolateTemplate(String(node.config?.parameters ?? '[]'), state),
+        ) as { key: string; pattern: string }[];
+      } catch {
+        parameters = [];
+      }
+      const vars = { ...state.workflowVars };
+      for (const item of parameters) {
+        try {
+          const match = query.match(new RegExp(item.pattern));
+          vars[item.key] = match?.[1] ?? match?.[0] ?? '';
+        } catch {
+          vars[item.key] = '';
+        }
+      }
+      return { phase: 'next' as const, workflowVars: vars };
+    },
+    code: (node, state) => {
+      const text = interpolateTemplate(String(node.config?.template ?? ''), state);
+      const key = String(node.config?.outputKey ?? node.id);
+      return {
+        phase: 'next' as const,
+        workflowVars: { ...state.workflowVars, [key]: { result: text } },
+      };
+    },
     loop_start: (node, state) => {
       const decision = loopDecision(node, state);
       return { phase: decision.phase, workflowVars: decision.vars };
@@ -2629,7 +2743,12 @@ function buildAgentGraph(deps: AgentGraphDeps) {
         });
       }
       try {
-        const patch = await handler(node, state);
+        const stepCount = Number(state.workflowVars?.__workflow_steps ?? 0) + 1;
+        if (stepCount > 200) throw new Error('工作流执行步数超过安全上限（200）');
+        const patch = await handler(node, {
+          ...state,
+          workflowVars: { ...state.workflowVars, __workflow_steps: stepCount },
+        });
         if (job.workflowRunId && node.type !== 'end') {
           slot.lifecycleEvents.push({
             type: 'workflow_node_run',
@@ -2639,6 +2758,7 @@ function buildAgentGraph(deps: AgentGraphDeps) {
             status: 'done',
             output: summarizePatch(patch),
             durationMs: Date.now() - startedAt,
+            branch: patch.phase ? String(patch.phase) : undefined,
           });
         }
         return patch;
