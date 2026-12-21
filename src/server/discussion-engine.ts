@@ -2,6 +2,12 @@ import { agentDirectory, agentHistoryPath, agentManifestPath } from './agent-fil
 import { discussionProcessPool } from './process-pool.ts';
 import type { DiscussionWorkerJob } from './discussion-worker.ts';
 import {
+  createWorkflowRun,
+  finishWorkflowRun,
+  recordWorkflowNodeRun,
+  resolveAgentWorkflow,
+} from './workflow.ts';
+import {
   appendAgentExchangeMessage,
   appendAgentMessageHistory,
   appendMessage,
@@ -253,6 +259,14 @@ async function buildWorkerJob(
 ): Promise<Omit<DiscussionWorkerJob, 'jobId'>> {
   const files = await listAgentFileRefs(member.agent.id);
   const settings = agentSettings(member.agent);
+  const workflowInfo = await resolveAgentWorkflow(member.agent.id);
+  const workflowRunId = await createWorkflowRun({
+    sessionId: context.sessionId,
+    turnNo: context.roundNo,
+    agentId: member.agent.id,
+    workflowId: workflowInfo.workflowId,
+    dsl: workflowInfo.dsl,
+  });
 
   // 稳定前缀：主进程分配的本次任务角色。
   const taskRole = [
@@ -332,6 +346,8 @@ async function buildWorkerJob(
       maxResults: member.agent.searchMaxResults,
     },
     toolPolicy: member.agent.toolPolicy,
+    workflow: workflowInfo.dsl,
+    workflowRunId,
   };
 }
 
@@ -407,6 +423,7 @@ async function runDiscussionRoundStreamLocked(
   }[] = [];
 
   const memberByJob = new Map<string, DiscussionMember>();
+  const workflowRunByJob = new Map<string, string>();
   const messageByJob = new Map<string, number>();
   const exchangeRowIdsByJob = new Map<string, number[]>();
   const reasoningByJob = new Map<string, string>();
@@ -417,6 +434,11 @@ async function runDiscussionRoundStreamLocked(
   let localMessageId = -1_000_000;
   let localActivityId = -2_000_000;
   const startingByJob = new Map<string, Promise<number | undefined>>();
+
+  const finishWorkflow = async (jobId: string, status: 'done' | 'error') => {
+    const runId = workflowRunByJob.get(jobId);
+    if (runId) await finishWorkflowRun(runId, status);
+  };
 
   function makeActivity(input: {
     messageId: number;
@@ -502,11 +524,13 @@ async function runDiscussionRoundStreamLocked(
   for (const [ordinal, member] of context.speakers.entries()) {
     const jobId = `${sessionId}:${context.roundNo}:${member.agent.id}`;
     memberByJob.set(jobId, member);
+    const payload = await buildWorkerJob(context, member, userContent);
+    if (payload.workflowRunId) workflowRunByJob.set(jobId, payload.workflowRunId);
 
     jobs.push({
       id: jobId,
       ordinal,
-      payload: await buildWorkerJob(context, member, userContent),
+      payload,
     });
   }
 
@@ -527,6 +551,7 @@ async function runDiscussionRoundStreamLocked(
         emit({ type: 'agent_skip', messageId: existingMessageId });
       }
       await setMemberStatus(sessionId, member.agent.id, context.roundNo, 'done');
+      await finishWorkflow(jobId, 'done');
       return;
     }
 
@@ -553,6 +578,7 @@ async function runDiscussionRoundStreamLocked(
     });
     emit({ type: 'agent_done', messageId, content, mentions });
     await setMemberStatus(sessionId, member.agent.id, context.roundNo, 'done');
+    await finishWorkflow(jobId, 'done');
   }
 
   async function finalizeError(jobId: string, errorText: string): Promise<void> {
@@ -570,6 +596,7 @@ async function runDiscussionRoundStreamLocked(
         aborted ? 'stopped' : 'error',
       );
     }
+    await finishWorkflow(jobId, 'error');
 
     if (messageId !== undefined) {
       const content = aborted ? '已停止' : anomaly ? errorText : `调用失败：${errorText}`;
@@ -655,6 +682,10 @@ async function runDiscussionRoundStreamLocked(
       },
       onLifecycleEvents: async (jobId, events) => {
         for (const event of events) {
+          if (event.type === 'workflow_node_run') {
+            await recordWorkflowNodeRun(event);
+            continue;
+          }
           if (event.type === 'thread_agent_register') {
             const registration = event.registration as {
               processId?: string;

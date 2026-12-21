@@ -1,0 +1,234 @@
+import { randomBytes } from 'node:crypto';
+import { getDb, nowIso } from './db.ts';
+import { writeSql, writeSqlBatch, writeSqlInsert } from './db-writer.ts';
+import {
+  DEFAULT_AGENT_WORKFLOW,
+  type AgentWorkflowDsl,
+  type WorkflowNodeRunEvent,
+} from './workflow-types.ts';
+
+export type { AgentWorkflowDsl, WorkflowNodeRunEvent } from './workflow-types.ts';
+
+let ensured = false;
+
+function newId(): string {
+  return randomBytes(8).toString('hex');
+}
+
+export function ensureWorkflowTables(): void {
+  if (ensured) return;
+  const db = getDb();
+
+  const agentColumns = db.prepare('PRAGMA table_info(agent_setting)').all() as { name: string }[];
+  if (!agentColumns.some((column) => column.name === 'workflow_id')) {
+    db.exec('ALTER TABLE agent_setting ADD COLUMN workflow_id TEXT');
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS workflow_definitions (
+      id          TEXT PRIMARY KEY CHECK (length(id) = 16),
+      name        TEXT NOT NULL,
+      version     INTEGER NOT NULL DEFAULT 1,
+      status      TEXT NOT NULL DEFAULT 'draft'
+                  CHECK (status IN ('draft', 'published')),
+      dsl_json    TEXT NOT NULL,
+      created_at  TEXT NOT NULL,
+      updated_at  TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS workflow_runs (
+      id                 TEXT PRIMARY KEY CHECK (length(id) = 16),
+      session_id         TEXT NOT NULL,
+      turn_no            INTEGER NOT NULL,
+      agent_id           TEXT NOT NULL,
+      workflow_id        TEXT,
+      graph_snapshot_json TEXT NOT NULL,
+      status             TEXT NOT NULL DEFAULT 'running'
+                         CHECK (status IN ('running', 'done', 'error')),
+      started_at         TEXT NOT NULL,
+      ended_at           TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS workflow_node_runs (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id      TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+      node_id     TEXT NOT NULL,
+      node_type   TEXT NOT NULL,
+      status      TEXT NOT NULL CHECK (status IN ('running', 'done', 'error')),
+      input_json  TEXT NOT NULL DEFAULT '{}',
+      output_json TEXT NOT NULL DEFAULT '{}',
+      error       TEXT,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      started_at  TEXT NOT NULL,
+      ended_at    TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_workflow_runs_session
+      ON workflow_runs (session_id, turn_no, agent_id);
+    CREATE INDEX IF NOT EXISTS idx_workflow_node_runs_run
+      ON workflow_node_runs (run_id, id);
+  `);
+
+  ensured = true;
+}
+
+export function parseWorkflowDsl(value: unknown): AgentWorkflowDsl {
+  if (!value || typeof value !== 'object') throw new Error('工作流定义格式错误');
+  const dsl = value as AgentWorkflowDsl;
+  if (dsl.kind !== 'agent-workflow') throw new Error('工作流类型不匹配');
+  if (!dsl.graph || !Array.isArray(dsl.graph.nodes) || !Array.isArray(dsl.graph.edges)) {
+    throw new Error('工作流图结构不完整');
+  }
+  if (!dsl.graph.nodes.some((node) => node.id === dsl.graph.startNodeId)) {
+    throw new Error('工作流起始节点不存在');
+  }
+  return dsl;
+}
+
+export async function resolveAgentWorkflow(
+  agentId: string,
+): Promise<{ workflowId: string | null; dsl: AgentWorkflowDsl }> {
+  ensureWorkflowTables();
+  const row = getDb()
+    .prepare('SELECT workflow_id FROM agent_setting WHERE id = ?')
+    .get(agentId) as { workflow_id: string | null } | undefined;
+  const workflowId = row?.workflow_id ?? null;
+  if (!workflowId) return { workflowId: null, dsl: DEFAULT_AGENT_WORKFLOW };
+  const definition = getDb()
+    .prepare("SELECT dsl_json FROM workflow_definitions WHERE id = ? AND status = 'published'")
+    .get(workflowId) as { dsl_json: string } | undefined;
+  if (!definition) return { workflowId: null, dsl: DEFAULT_AGENT_WORKFLOW };
+  return { workflowId, dsl: parseWorkflowDsl(JSON.parse(definition.dsl_json)) };
+}
+
+export async function createWorkflowRun(input: {
+  sessionId: string;
+  turnNo: number;
+  agentId: string;
+  workflowId: string | null;
+  dsl: AgentWorkflowDsl;
+}): Promise<string> {
+  ensureWorkflowTables();
+  const id = newId();
+  await writeSqlInsert(
+    `INSERT INTO workflow_runs
+       (id, session_id, turn_no, agent_id, workflow_id, graph_snapshot_json, status, started_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'running', ?)`,
+    [
+      id,
+      input.sessionId,
+      input.turnNo,
+      input.agentId,
+      input.workflowId,
+      JSON.stringify(input.dsl),
+      nowIso(),
+    ],
+  );
+  return id;
+}
+
+export async function finishWorkflowRun(
+  runId: string,
+  status: 'done' | 'error',
+): Promise<void> {
+  ensureWorkflowTables();
+  await writeSql(
+    'UPDATE workflow_runs SET status = ?, ended_at = ? WHERE id = ? AND status = ?',
+    [status, nowIso(), runId, 'running'],
+  );
+}
+
+export async function recordWorkflowNodeRun(event: WorkflowNodeRunEvent): Promise<void> {
+  ensureWorkflowTables();
+  const now = nowIso();
+  await writeSqlInsert(
+    `INSERT INTO workflow_node_runs
+       (run_id, node_id, node_type, status, input_json, output_json, error, duration_ms, started_at, ended_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      event.runId,
+      event.nodeId,
+      event.nodeType,
+      event.status,
+      event.input ?? '{}',
+      event.output ?? '{}',
+      event.error ?? null,
+      event.durationMs,
+      now,
+      now,
+    ],
+  );
+}
+
+export async function saveWorkflowDefinition(input: {
+  id?: string;
+  name: string;
+  dsl: AgentWorkflowDsl;
+}): Promise<string> {
+  ensureWorkflowTables();
+  const parsed = parseWorkflowDsl(input.dsl);
+  const id = input.id ?? newId();
+  const now = nowIso();
+  const existing = getDb()
+    .prepare('SELECT version FROM workflow_definitions WHERE id = ?')
+    .get(id) as { version: number } | undefined;
+  const version = (existing?.version ?? 0) + 1;
+
+  if (existing) {
+    await writeSql(
+      `UPDATE workflow_definitions
+          SET name = ?, version = ?, dsl_json = ?, status = 'draft', updated_at = ?
+        WHERE id = ?`,
+      [input.name, version, JSON.stringify(parsed), now, id],
+    );
+  } else {
+    await writeSqlInsert(
+      `INSERT INTO workflow_definitions
+         (id, name, version, status, dsl_json, created_at, updated_at)
+       VALUES (?, ?, ?, 'draft', ?, ?, ?)`,
+      [id, input.name, version, JSON.stringify(parsed), now, now],
+    );
+  }
+  return id;
+}
+
+export async function publishWorkflowDefinition(id: string): Promise<void> {
+  ensureWorkflowTables();
+  await writeSql(
+    "UPDATE workflow_definitions SET status = 'published', updated_at = ? WHERE id = ?",
+    [nowIso(), id],
+  );
+}
+
+export async function setAgentWorkflow(agentId: string, workflowId: string | null): Promise<void> {
+  ensureWorkflowTables();
+  await writeSqlBatch({
+    transaction: true,
+    statements: [
+      {
+        sql: 'UPDATE agent_setting SET workflow_id = ?, updated_at = ? WHERE id = ?',
+        params: [workflowId, nowIso(), agentId],
+      },
+    ],
+  });
+}
+
+export async function listWorkflowDefinitions(): Promise<
+  { id: string; name: string; version: number; status: string; updatedAt: string }[]
+> {
+  ensureWorkflowTables();
+  const rows = getDb()
+    .prepare(
+      `SELECT id, name, version, status, updated_at
+         FROM workflow_definitions
+        ORDER BY updated_at DESC`,
+    )
+    .all() as { id: string; name: string; version: number; status: string; updated_at: string }[];
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    version: row.version,
+    status: row.status,
+    updatedAt: row.updated_at,
+  }));
+}

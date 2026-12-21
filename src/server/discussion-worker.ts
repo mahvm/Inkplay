@@ -1,5 +1,12 @@
 import { END, START, StateGraph } from '@langchain/langgraph';
 import { nowIso } from './db.ts';
+import {
+  DEFAULT_AGENT_WORKFLOW,
+  type AgentWorkflowDsl,
+  type AgentWorkflowEdge,
+  type AgentWorkflowNode,
+  type WorkflowNodeRunEvent,
+} from './workflow-types.ts';
 import { z } from 'zod';
 import {
   type ChatToolCall,
@@ -97,6 +104,8 @@ export interface DiscussionWorkerJob {
   disableThinking: boolean;
   search: DiscussionSearchConfig;
   toolPolicy?: DiscussionToolPolicy;
+  workflow: AgentWorkflowDsl;
+  workflowRunId?: string;
 }
 
 export type { ToolStatus } from './ai/tool-runtime.ts';
@@ -382,6 +391,7 @@ export interface WorkerOutputChunk {
 }
 
 export type WorkerLifecycleEvent =
+  | WorkflowNodeRunEvent
   | { type: 'thread_agent_register'; registration: ThreadAgentRegistration }
   | { type: 'turn_start'; turnIndex: number; turnId: string }
   | {
@@ -2374,35 +2384,129 @@ function buildAgentGraph(deps: AgentGraphDeps) {
     return { turns, finalAttempt: attempt, phase: 'end' };
   };
 
-  return new StateGraph(AgentStateSchema)
-    .addNode('think', thinkNode)
-    .addNode('act', actNode)
-    .addNode('observe', observeNode)
-    .addNode('reflect', reflectNode)
-    .addNode('finalize', finalizeNode)
-    .addEdge(START, 'think')
-    .addConditionalEdges('think', (state: AgentState) => state.phase, {
-      act: 'act',
-      reflect: 'reflect',
-      finalize: 'finalize',
-      end: END,
-    })
-    .addConditionalEdges('act', (state: AgentState) => state.phase, {
-      act: 'act',
-      observe: 'observe',
-    })
-    .addEdge('observe', 'reflect')
-    .addConditionalEdges('reflect', (state: AgentState) => state.phase, {
-      think: 'think',
-      act: 'act',
-      finalize: 'finalize',
-      end: END,
-    })
-    .addConditionalEdges('finalize', (state: AgentState) => state.phase, {
-      finalize: 'finalize',
-      end: END,
-    })
-    .compile();
+  const handlers: Record<
+    string,
+    (state: AgentState) => Promise<Partial<AgentState>> | Partial<AgentState>
+  > = {
+    think: thinkNode,
+    act: actNode,
+    observe: observeNode,
+    reflect: reflectNode,
+    finalize: finalizeNode,
+    end: () => ({ phase: 'end' as const }),
+  };
+
+  const summarizeState = (state: AgentState): string =>
+    JSON.stringify({
+      step: state.step,
+      phase: state.phase,
+      turnIndex: state.turnIndex,
+      turns: state.turns.length,
+      pendingToolCalls: state.pendingToolCalls.length,
+      finalTextChars: state.finalText.length,
+    });
+
+  const summarizePatch = (patch: Partial<AgentState>): string =>
+    JSON.stringify({
+      step: patch.step,
+      phase: patch.phase,
+      turnIndex: patch.turnIndex,
+      pendingToolCalls: patch.pendingToolCalls?.length ?? 0,
+      finalTextChars: patch.finalText?.length ?? 0,
+    });
+
+  const traceNode = (
+    node: AgentWorkflowNode,
+    handler: (state: AgentState) => Promise<Partial<AgentState>> | Partial<AgentState>,
+  ) => {
+    return async (state: AgentState): Promise<Partial<AgentState>> => {
+      const startedAt = Date.now();
+      if (job.workflowRunId && node.type !== 'end') {
+        slot.lifecycleEvents.push({
+          type: 'workflow_node_run',
+          runId: job.workflowRunId,
+          nodeId: node.id,
+          nodeType: node.type,
+          status: 'running',
+          input: summarizeState(state),
+          durationMs: 0,
+        });
+      }
+      try {
+        const patch = await handler(state);
+        if (job.workflowRunId && node.type !== 'end') {
+          slot.lifecycleEvents.push({
+            type: 'workflow_node_run',
+            runId: job.workflowRunId,
+            nodeId: node.id,
+            nodeType: node.type,
+            status: 'done',
+            output: summarizePatch(patch),
+            durationMs: Date.now() - startedAt,
+          });
+        }
+        return patch;
+      } catch (error) {
+        if (job.workflowRunId && node.type !== 'end') {
+          slot.lifecycleEvents.push({
+            type: 'workflow_node_run',
+            runId: job.workflowRunId,
+            nodeId: node.id,
+            nodeType: node.type,
+            status: 'error',
+            error: error instanceof Error ? error.message : String(error),
+            durationMs: Date.now() - startedAt,
+          });
+        }
+        throw error;
+      }
+    };
+  };
+
+  const workflow = job.workflow ?? DEFAULT_AGENT_WORKFLOW;
+  const graph = new StateGraph(AgentStateSchema);
+  const outgoing = new Map<string, AgentWorkflowEdge[]>();
+  for (const edge of workflow.graph.edges) {
+    const list = outgoing.get(edge.source) ?? [];
+    list.push(edge);
+    outgoing.set(edge.source, list);
+  }
+
+  for (const node of workflow.graph.nodes) {
+    if (node.type === 'end') continue;
+    const handler = handlers[node.type];
+    if (!handler) throw new Error(`工作流节点类型不支持：${node.type}`);
+    graph.addNode(node.id, traceNode(node, handler));
+  }
+  graph.addEdge(START, workflow.graph.startNodeId as typeof END);
+
+  for (const node of workflow.graph.nodes) {
+    if (node.type === 'end') continue;
+    const edges = outgoing.get(node.id) ?? [];
+    if (edges.length === 0) continue;
+    const targets = edges.every((edge) => edge.sourceHandle)
+      ? Object.fromEntries(
+          edges.map((edge) => [
+            edge.sourceHandle as string,
+            edge.target === 'end' ? END : edge.target,
+          ]),
+        )
+      : null;
+    if (targets) {
+      graph.addConditionalEdges(
+        node.id as typeof START,
+        (state: AgentState) => String(state.phase),
+        targets as Record<string, typeof END>,
+      );
+    } else {
+      graph.addEdge(
+        node.id as typeof START,
+        (edges[0].target === 'end' ? END : edges[0].target) as typeof END,
+      );
+    }
+  }
+
+  return graph.compile();
 }
 
 async function run(job: DiscussionWorkerJob, slot: SlotState): Promise<void> {
