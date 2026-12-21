@@ -1265,7 +1265,22 @@ const AgentStateSchema = z.object({
   finalReason: z.string(),
   finalAttempt: z.number(),
   finalText: z.string(),
-  phase: z.enum(['think', 'act', 'observe', 'reflect', 'finalize', 'end']),
+  workflowVars: z.record(z.string(), z.any()),
+  phase: z.enum([
+    'start',
+    'next',
+    'think',
+    'act',
+    'observe',
+    'reflect',
+    'condition',
+    'loop',
+    'exit',
+    'true',
+    'false',
+    'finalize',
+    'end',
+  ]),
 });
 
 type AgentState = z.infer<typeof AgentStateSchema>;
@@ -2384,15 +2399,91 @@ function buildAgentGraph(deps: AgentGraphDeps) {
     return { turns, finalAttempt: attempt, phase: 'end' };
   };
 
-  const handlers: Record<
-    string,
-    (state: AgentState) => Promise<Partial<AgentState>> | Partial<AgentState>
-  > = {
-    think: thinkNode,
-    act: actNode,
-    observe: observeNode,
-    reflect: reflectNode,
-    finalize: finalizeNode,
+  type WorkflowNodeHandler = (
+    node: AgentWorkflowNode,
+    state: AgentState,
+  ) => Promise<Partial<AgentState>> | Partial<AgentState>;
+
+  const readExpressionPath = (root: unknown, path: string): unknown => {
+    let value: unknown = root;
+    for (const key of path.split('.')) {
+      if (!value || typeof value !== 'object') return undefined;
+      value = (value as Record<string, unknown>)[key];
+    }
+    return value;
+  };
+
+  const parseExpressionValue = (raw: string): unknown => {
+    const text = raw.trim();
+    if (text === 'true') return true;
+    if (text === 'false') return false;
+    if (text === 'null') return null;
+    if (/^-?\d+(\.\d+)?$/.test(text)) return Number(text);
+    if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
+      return text.slice(1, -1);
+    }
+    return text;
+  };
+
+  const evaluateExpression = (expression: string, state: AgentState): boolean => {
+    const text = String(expression ?? '').trim();
+    if (!text || text === 'true') return true;
+    if (text === 'false') return false;
+    const match = text.match(
+      /^(state\.[\w.]+|vars\.[\w.]+)\s*(===|==|!==|!=|>=|<=|>|<)\s*(.+)$/,
+    );
+    if (!match) return false;
+    const left =
+      match[1].startsWith('state.')
+        ? readExpressionPath(state, match[1].slice(6))
+        : readExpressionPath(state.workflowVars, match[1].slice(5));
+    const operator = match[2];
+    const right = parseExpressionValue(match[3]);
+    switch (operator) {
+      case '===':
+        return left === right;
+      case '==':
+        return String(left) === String(right);
+      case '!==':
+        return left !== right;
+      case '!=':
+        return String(left) !== String(right);
+      case '>=':
+        return Number(left) >= Number(right);
+      case '<=':
+        return Number(left) <= Number(right);
+      case '>':
+        return Number(left) > Number(right);
+      case '<':
+        return Number(left) < Number(right);
+      default:
+        return false;
+    }
+  };
+
+  const handlers: Record<string, WorkflowNodeHandler> = {
+    start: () => ({ phase: 'next' as const }),
+    think: (_node, state) => thinkNode(state),
+    act: (_node, state) => actNode(state),
+    observe: (_node, state) => observeNode(state),
+    reflect: (_node, state) => reflectNode(state),
+    finalize: (_node, state) => finalizeNode(state),
+    condition: (node, state) => ({
+      phase: evaluateExpression(String(node.config?.expression ?? 'true'), state)
+        ? ('true' as const)
+        : ('false' as const),
+    }),
+    loop: (node, state) => {
+      const key = `__loop_${node.id}`;
+      const current = Number(state.workflowVars?.[key] ?? 0) + 1;
+      const maxIterations = Math.max(1, Number(node.config?.maxIterations ?? 1));
+      const until = String(node.config?.untilExpression ?? '');
+      const exit = until ? evaluateExpression(until, state) : current >= maxIterations;
+      return {
+        workflowVars: { ...state.workflowVars, [key]: current },
+        phase: exit ? ('exit' as const) : ('loop' as const),
+      };
+    },
     end: () => ({ phase: 'end' as const }),
   };
 
@@ -2415,10 +2506,7 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       finalTextChars: patch.finalText?.length ?? 0,
     });
 
-  const traceNode = (
-    node: AgentWorkflowNode,
-    handler: (state: AgentState) => Promise<Partial<AgentState>> | Partial<AgentState>,
-  ) => {
+  const traceNode = (node: AgentWorkflowNode, handler: WorkflowNodeHandler) => {
     return async (state: AgentState): Promise<Partial<AgentState>> => {
       const startedAt = Date.now();
       if (job.workflowRunId && node.type !== 'end') {
@@ -2433,7 +2521,7 @@ function buildAgentGraph(deps: AgentGraphDeps) {
         });
       }
       try {
-        const patch = await handler(state);
+        const patch = await handler(node, state);
         if (job.workflowRunId && node.type !== 'end') {
           slot.lifecycleEvents.push({
             type: 'workflow_node_run',
@@ -2591,7 +2679,8 @@ async function run(job: DiscussionWorkerJob, slot: SlotState): Promise<void> {
       finalReason: `工具轮次已达到上限（上限 ${maxRounds} 轮）。`,
       finalAttempt: 0,
       finalText: '',
-      phase: 'think',
+      workflowVars: {},
+      phase: 'start',
     };
 
     await graph.invoke(initialState, {

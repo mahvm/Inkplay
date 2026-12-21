@@ -1,8 +1,11 @@
 export type AgentWorkflowNodeType =
+  | 'start'
   | 'think'
   | 'act'
   | 'observe'
   | 'reflect'
+  | 'condition'
+  | 'loop'
   | 'finalize'
   | 'end';
 
@@ -48,10 +51,11 @@ export interface WorkflowNodeRunEvent {
 
 export const DEFAULT_AGENT_WORKFLOW: AgentWorkflowDsl = {
   kind: 'agent-workflow',
-  version: 1,
+  version: 2,
   graph: {
-    startNodeId: 'think',
+    startNodeId: 'start',
     nodes: [
+      { id: 'start', type: 'start', title: '开始' },
       { id: 'think', type: 'think', title: '模型思考与拟稿' },
       { id: 'act', type: 'act', title: '执行工具调用' },
       { id: 'observe', type: 'observe', title: '整理工具结果' },
@@ -60,6 +64,7 @@ export const DEFAULT_AGENT_WORKFLOW: AgentWorkflowDsl = {
       { id: 'end', type: 'end', title: '结束' },
     ],
     edges: [
+      { id: 'start:think', source: 'start', target: 'think', sourceHandle: 'next' },
       { id: 'think:act', source: 'think', target: 'act', sourceHandle: 'act' },
       { id: 'think:reflect', source: 'think', target: 'reflect', sourceHandle: 'reflect' },
       { id: 'think:finalize', source: 'think', target: 'finalize', sourceHandle: 'finalize' },

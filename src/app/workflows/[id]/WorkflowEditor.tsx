@@ -64,15 +64,30 @@ type WorkflowRun = {
 };
 
 const NODE_TYPES: AgentWorkflowNodeType[] = [
+  'start',
+  'think',
+  'act',
+  'observe',
+  'reflect',
+  'condition',
+  'loop',
+  'finalize',
+  'end',
+];
+
+const HANDLES = [
+  'next',
   'think',
   'act',
   'observe',
   'reflect',
   'finalize',
   'end',
+  'true',
+  'false',
+  'loop',
+  'exit',
 ];
-
-const HANDLES = ['think', 'act', 'observe', 'reflect', 'finalize', 'end', 'next'];
 
 function WorkflowNodeCard({ data, selected }: NodeProps<WorkflowFlowNode>) {
   return (
