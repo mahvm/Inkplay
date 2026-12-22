@@ -4,6 +4,7 @@ import '@xyflow/react/dist/style.css';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import Link from 'next/link';
 import {
   addEdge,
   Background,
@@ -511,67 +512,66 @@ export function WorkflowEditor({
   }
 
   return (
-    <div className="min-h-[70vh]">
-      <div className="flex min-h-[70vh] flex-col gap-3 rounded-xl border border-zinc-200 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="flex h-9 items-center justify-between rounded-t-xl border-b border-zinc-200 bg-zinc-50 px-3 text-xs dark:border-zinc-800 dark:bg-zinc-950/40">
-          <div className="flex min-w-0 items-center gap-2 text-zinc-400">
-            <span className="truncate">
-              {dirty ? '保存中…' : `自动保存 ${new Date(lastSavedAt).toLocaleTimeString('zh-CN')}`}
-            </span>
-            <span>·</span>
-            <span>{workflowStatus === 'published' ? '已发布' : '未发布'}</span>
-            {message ? <span className="text-emerald-600">{message}</span> : null}
-          </div>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setTestPanelOpen(true)}
-              title="测试运行 (Alt+R)"
-              className="flex items-center gap-1 rounded-md border border-sky-200 bg-white px-2 py-1 text-sky-600 dark:border-sky-900 dark:bg-zinc-900"
-            >
-              <span>▶</span>
-              <span>测试运行</span>
-              <span className="text-[10px] text-zinc-400">Alt R</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setSettingsOpen((current) => !current)}
-              title="工作流设置"
-              className="rounded-md border border-zinc-200 px-2 py-1 text-zinc-500 dark:border-zinc-700"
-            >
-              ≡
-            </button>
-            <button
-              type="button"
-              onClick={() => void save(false)}
-              disabled={saving}
-              title="保存"
-              className="rounded-md border border-zinc-200 px-2 py-1 text-zinc-500 disabled:opacity-50 dark:border-zinc-700"
-            >
-              ▣
-            </button>
-            <button
-              type="button"
-              onClick={() => void save(true)}
-              disabled={saving}
-              title="应用"
-              className="rounded-md bg-blue-600 px-2 py-1 text-white disabled:opacity-50"
-            >
-              应用 ▾
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setHistoryOpen((current) => !current);
-                void loadRuns();
-              }}
-              title="运行历史"
-              className="rounded-md border border-zinc-200 px-2 py-1 text-zinc-500 dark:border-zinc-700"
-            >
-              ↺
-            </button>
-          </div>
-        </div>
+    <div className="relative h-screen w-full overflow-hidden bg-zinc-50 dark:bg-zinc-950">
+      <div className="absolute left-3 top-3 z-20 flex items-center gap-2 rounded-full border border-zinc-200 bg-white/95 px-3 py-1.5 text-xs text-zinc-500 shadow-sm dark:border-zinc-700 dark:bg-zinc-900/95">
+        <Link href="/workflows" title="返回工作流列表" className="text-zinc-400 hover:text-zinc-700">
+          ←
+        </Link>
+        {dirty ? '保存中…' : `自动保存 ${new Date(lastSavedAt).toLocaleTimeString('zh-CN')}`}
+        <span>·</span>
+        <span>{workflowStatus === 'published' ? '已发布' : '未发布'}</span>
+        {message ? <span className="text-emerald-600">{message}</span> : null}
+      </div>
+
+      <div className="absolute right-3 top-3 z-20 flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setTestPanelOpen(true)}
+          title="测试运行 (Alt+R)"
+          className="flex items-center gap-1 rounded-full border border-sky-200 bg-white px-3 py-1.5 text-xs text-sky-600 shadow-sm dark:border-sky-900 dark:bg-zinc-900"
+        >
+          <span>▶</span>
+          <span>测试运行</span>
+          <span className="text-[10px] text-zinc-400">Alt R</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setSettingsOpen((current) => !current)}
+          title="工作流设置"
+          className="rounded-full border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-500 shadow-sm dark:border-zinc-700 dark:bg-zinc-900"
+        >
+          ≡
+        </button>
+        <button
+          type="button"
+          onClick={() => void save(false)}
+          disabled={saving}
+          title="保存"
+          className="rounded-full border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-500 shadow-sm disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
+        >
+          ▣
+        </button>
+        <button
+          type="button"
+          onClick={() => void save(true)}
+          disabled={saving}
+          title="应用"
+          className="rounded-full bg-blue-600 px-3 py-1.5 text-xs text-white shadow-sm disabled:opacity-50"
+        >
+          应用 ▾
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setHistoryOpen((current) => !current);
+            void loadRuns();
+          }}
+          title="运行历史"
+          className="rounded-full border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-500 shadow-sm dark:border-zinc-700 dark:bg-zinc-900"
+        >
+          ↺
+        </button>
+      </div>
 
         {settingsOpen ? (
           <div className="absolute right-3 top-11 z-50 w-72 rounded-lg border border-zinc-200 bg-white p-3 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
@@ -639,8 +639,7 @@ export function WorkflowEditor({
           </div>
         ) : null}
 
-        <div className="flex-1 p-3">
-        <div className="relative h-[600px] w-full rounded-lg border border-zinc-200 dark:border-zinc-800">
+        <div className="absolute inset-0">
           <ReactFlow
             style={{ width: '100%', height: '100%' }}
             fitViewOptions={{ padding: 0.2 }}
@@ -682,8 +681,6 @@ export function WorkflowEditor({
             <MiniMap />
           </ReactFlow>
         </div>
-        </div>
-      </div>
 
       <aside className="pointer-events-none fixed right-0 top-0 z-30 h-screen w-[400px]">
         {testPanelOpen ? (

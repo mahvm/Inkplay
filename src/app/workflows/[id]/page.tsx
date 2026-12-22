@@ -1,4 +1,3 @@
-import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { connection } from 'next/server';
 import { getWorkflowDefinition, listAgentsWithWorkflow } from '@/server/workflow';
@@ -20,15 +19,7 @@ export default async function WorkflowEditorPage({
   if (!definition) notFound();
 
   return (
-    <main className="mx-auto w-full max-w-[1600px] px-4 py-6 sm:px-8">
-      <nav className="mb-4 flex items-center gap-4 text-sm">
-        <Link href="/workflows" className="text-zinc-500 hover:text-zinc-900 dark:text-zinc-400">
-          ← 工作流列表
-        </Link>
-        <span className="text-xs text-zinc-400">
-          {definition.status === 'published' ? '已发布' : '草稿'} · v{definition.version}
-        </span>
-      </nav>
+    <main className="h-screen w-full overflow-hidden">
       <WorkflowEditor definition={definition} agents={agents} />
     </main>
   );
