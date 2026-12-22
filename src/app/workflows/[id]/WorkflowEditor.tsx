@@ -2,7 +2,7 @@
 
 import '@xyflow/react/dist/style.css';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   addEdge,
@@ -36,6 +36,7 @@ type Definition = {
   name: string;
   version: number;
   status: string;
+  updatedAt: string;
   dsl: AgentWorkflowDsl;
 };
 
@@ -216,11 +217,17 @@ export function WorkflowEditor({
   } | null>(null);
   const [previewError, setPreviewError] = useState('');
   const [testPanelOpen, setTestPanelOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [workflowStatus, setWorkflowStatus] = useState(definition.status);
+  const [lastSavedAt, setLastSavedAt] = useState(definition.updatedAt);
+  const [dirty, setDirty] = useState(false);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
     nodeId?: string;
   } | null>(null);
+  const firstRender = useRef(true);
 
   const selectedNode = nodes.find((node) => node.id === selectedId) ?? null;
   const selectedRunNode = runs[0]?.nodes.find((node) => node.nodeId === selectedId) ?? null;
@@ -248,6 +255,36 @@ export function WorkflowEditor({
   useEffect(() => {
     void loadRuns();
   }, [loadRuns]);
+
+  useEffect(() => {
+    if (firstRender.current) {
+      firstRender.current = false;
+      return;
+    }
+    setDirty(true);
+  }, [name, nodes, edges, startNodeId]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/workflows/${definition.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, dsl: flowToDsl(nodes, edges, startNodeId) }),
+        });
+        if (res.ok) {
+          setLastSavedAt(new Date().toISOString());
+          setDirty(false);
+        } else {
+          setMessage('自动保存失败');
+        }
+      } catch {
+        setMessage('自动保存失败');
+      }
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [dirty, name, nodes, edges, startNodeId, definition.id]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -420,6 +457,9 @@ export function WorkflowEditor({
           return false;
         }
       }
+      setLastSavedAt(new Date().toISOString());
+      setDirty(false);
+      if (publish) setWorkflowStatus('published');
       setMessage(publish ? '已保存并应用' : '已保存');
       router.refresh();
       return true;
@@ -473,56 +513,134 @@ export function WorkflowEditor({
   return (
     <div className="min-h-[70vh]">
       <div className="flex min-h-[70vh] flex-col gap-3 rounded-xl border border-zinc-200 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="flex flex-wrap items-center gap-2">
-          <input
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            className="rounded-lg border border-zinc-200 px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-950"
-          />
-          <select
-            value={startNodeId}
-            onChange={(event) => setStartNodeId(event.target.value)}
-            className="rounded-lg border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-          >
-            <option value="">选择起始节点</option>
-            {nodes.map((node) => (
-              <option key={node.id} value={node.id}>
-                {node.data.label}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            onClick={() => void save(false)}
-            disabled={saving}
-            className="rounded-lg border px-2 py-1 text-xs disabled:opacity-50"
-          >
-            保存
-          </button>
-          <button
-            type="button"
-            onClick={() => void save(true)}
-            disabled={saving}
-            className="rounded-lg bg-zinc-900 px-2 py-1 text-xs text-white disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
-          >
-            保存并应用
-          </button>
-          {message ? <span className="text-xs text-emerald-600">{message}</span> : null}
-        </div>
-
-        <div className="relative h-[600px] w-full rounded-lg border border-zinc-200 dark:border-zinc-800">
-          <div className="absolute right-3 top-3 z-20 flex items-center rounded-lg border border-zinc-200 bg-white/95 px-1 py-1 shadow-sm dark:border-zinc-700 dark:bg-zinc-900/95">
+        <div className="flex h-9 items-center justify-between rounded-t-xl border-b border-zinc-200 bg-zinc-50 px-3 text-xs dark:border-zinc-800 dark:bg-zinc-950/40">
+          <div className="flex min-w-0 items-center gap-2 text-zinc-400">
+            <span className="truncate">
+              {dirty ? '保存中…' : `自动保存 ${new Date(lastSavedAt).toLocaleTimeString('zh-CN')}`}
+            </span>
+            <span>·</span>
+            <span>{workflowStatus === 'published' ? '已发布' : '未发布'}</span>
+            {message ? <span className="text-emerald-600">{message}</span> : null}
+          </div>
+          <div className="flex items-center gap-1">
             <button
               type="button"
               onClick={() => setTestPanelOpen(true)}
               title="测试运行 (Alt+R)"
-              className="flex items-center gap-1 rounded-md px-2 py-1 text-xs text-sky-600 hover:bg-sky-50 dark:hover:bg-sky-950/30"
+              className="flex items-center gap-1 rounded-md border border-sky-200 bg-white px-2 py-1 text-sky-600 dark:border-sky-900 dark:bg-zinc-900"
             >
               <span>▶</span>
               <span>测试运行</span>
               <span className="text-[10px] text-zinc-400">Alt R</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen((current) => !current)}
+              title="工作流设置"
+              className="rounded-md border border-zinc-200 px-2 py-1 text-zinc-500 dark:border-zinc-700"
+            >
+              ≡
+            </button>
+            <button
+              type="button"
+              onClick={() => void save(false)}
+              disabled={saving}
+              title="保存"
+              className="rounded-md border border-zinc-200 px-2 py-1 text-zinc-500 disabled:opacity-50 dark:border-zinc-700"
+            >
+              ▣
+            </button>
+            <button
+              type="button"
+              onClick={() => void save(true)}
+              disabled={saving}
+              title="应用"
+              className="rounded-md bg-blue-600 px-2 py-1 text-white disabled:opacity-50"
+            >
+              应用 ▾
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setHistoryOpen((current) => !current);
+                void loadRuns();
+              }}
+              title="运行历史"
+              className="rounded-md border border-zinc-200 px-2 py-1 text-zinc-500 dark:border-zinc-700"
+            >
+              ↺
+            </button>
           </div>
+        </div>
+
+        {settingsOpen ? (
+          <div className="absolute right-3 top-11 z-50 w-72 rounded-lg border border-zinc-200 bg-white p-3 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-xs font-medium">工作流设置</span>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(false)}
+                className="text-xs text-zinc-400"
+              >
+                ×
+              </button>
+            </div>
+            <label className="mb-2 block text-xs">
+              名称
+              <input
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+                className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+              />
+            </label>
+            <label className="block text-xs">
+              起始节点
+              <select
+                value={startNodeId}
+                onChange={(event) => setStartNodeId(event.target.value)}
+                className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+              >
+                <option value="">选择起始节点</option>
+                {nodes.map((node) => (
+                  <option key={node.id} value={node.id}>
+                    {node.data.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        ) : null}
+
+        {historyOpen ? (
+          <div className="absolute right-3 top-11 z-50 max-h-80 w-80 overflow-y-auto rounded-lg border border-zinc-200 bg-white p-3 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-xs font-medium">运行历史</span>
+              <button
+                type="button"
+                onClick={() => setHistoryOpen(false)}
+                className="text-xs text-zinc-400"
+              >
+                ×
+              </button>
+            </div>
+            {runs.length === 0 ? (
+              <p className="text-xs text-zinc-400">还没有运行记录。</p>
+            ) : (
+              runs.map((run) => (
+                <div
+                  key={run.id}
+                  className="mb-1 rounded border border-zinc-200 p-2 text-[11px] dark:border-zinc-800"
+                >
+                  第 {run.turnNo} 轮 · {run.agentId.slice(0, 6)} · {run.status} ·{' '}
+                  {new Date(run.startedAt).toLocaleTimeString('zh-CN')}
+                </div>
+              ))
+            )}
+          </div>
+        ) : null}
+
+        <div className="flex-1 p-3">
+        <div className="relative h-[600px] w-full rounded-lg border border-zinc-200 dark:border-zinc-800">
           <ReactFlow
             style={{ width: '100%', height: '100%' }}
             fitViewOptions={{ padding: 0.2 }}
@@ -563,6 +681,7 @@ export function WorkflowEditor({
             <Controls />
             <MiniMap />
           </ReactFlow>
+        </div>
         </div>
       </div>
 

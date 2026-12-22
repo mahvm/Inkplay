@@ -343,13 +343,23 @@ export async function getWorkflowDefinition(id: string): Promise<{
   name: string;
   version: number;
   status: string;
+  updatedAt: string;
   dsl: AgentWorkflowDsl;
 } | null> {
   ensureWorkflowTables();
   const row = getDb()
-    .prepare('SELECT id, name, version, status, dsl_json FROM workflow_definitions WHERE id = ?')
+    .prepare(
+      'SELECT id, name, version, status, updated_at, dsl_json FROM workflow_definitions WHERE id = ?',
+    )
     .get(id) as
-    | { id: string; name: string; version: number; status: string; dsl_json: string }
+    | {
+        id: string;
+        name: string;
+        version: number;
+        status: string;
+        updated_at: string;
+        dsl_json: string;
+      }
     | undefined;
   if (!row) return null;
   return {
@@ -357,6 +367,7 @@ export async function getWorkflowDefinition(id: string): Promise<{
     name: row.name,
     version: row.version,
     status: row.status,
+    updatedAt: row.updated_at,
     dsl: parseWorkflowDsl(JSON.parse(row.dsl_json)),
   };
 }
