@@ -63,8 +63,17 @@ export async function runWorkflowPreview(input: {
   const agent = agentId ? await getAgent(agentId) : null;
   if (!agent) throw new Error('测试运行需要选择一个智能体');
 
+  const startNode = dsl.graph.nodes.find((node) => node.id === dsl.graph.startNodeId);
+  const declaredInputs = Array.isArray(startNode?.config?.inputs)
+    ? (startNode?.config?.inputs as { name?: string }[])
+    : [];
+  const stateValues: Record<string, string> = { ...input.inputs };
+  stateValues.question =
+    stateValues.question ?? String(input.inputs[declaredInputs[0]?.name ?? ''] ?? '');
+  stateValues.history = stateValues.history ?? '';
+
   const variables: Record<string, unknown> = {
-    state: { question: input.inputs.question ?? '', history: input.inputs.history ?? '' },
+    state: stateValues,
     env: Object.fromEntries(
       (dsl.environment_variables ?? []).map((variable) => [
         variable.name,

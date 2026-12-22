@@ -33,6 +33,7 @@ import {
   type AgentWorkflowDsl,
   type AgentWorkflowNodeType,
   type WorkflowEnvVariable,
+  type WorkflowVarType,
 } from '@/server/workflow-types';
 
 type Definition = {
@@ -55,6 +56,14 @@ type WorkflowNodeData = {
 };
 
 type WorkflowFlowNode = Node<WorkflowNodeData, 'workflow'>;
+
+type StartInputField = {
+  id: string;
+  name: string;
+  label: string;
+  type: WorkflowVarType;
+  required: boolean;
+};
 
 type RunNode = {
   nodeId: string;
@@ -207,13 +216,17 @@ export function WorkflowEditor({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [nodePanelOpen, setNodePanelOpen] = useState(false);
   const [nodePanelTab, setNodePanelTab] = useState<'settings' | 'lastRun'>('settings');
+  const [nodeMoreOpen, setNodeMoreOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState('');
   const [boundAgentId, setBoundAgentId] = useState(
     agents.find((agent) => agent.workflowId === definition.id)?.id ?? '',
   );
   const [runs, setRuns] = useState<WorkflowRun[]>([]);
-  const [testInputs, setTestInputs] = useState({ question: '', history: '' });
+  const [testInputs, setTestInputs] = useState<Record<string, string>>({
+    question: '',
+    history: '',
+  });
   const [testAgentId, setTestAgentId] = useState(agents[0]?.id ?? '');
   const [testing, setTesting] = useState(false);
   const [preview, setPreview] = useState<{
@@ -430,6 +443,64 @@ export function WorkflowEditor({
 
   function patchBindings(bindings: WorkflowInputBinding[]) {
     patchConfig('inputs', bindings);
+  }
+
+  function readStartFields(node: WorkflowFlowNode): StartInputField[] {
+    const value = readNodeConfig(node).inputs;
+    if (Array.isArray(value) && value.every((item) => item && typeof item === 'object' && 'id' in item)) {
+      return value as StartInputField[];
+    }
+    return [
+      { id: 'question', name: 'question', label: '用户问题', type: 'string', required: true },
+      { id: 'history', name: 'history', label: '历史记录', type: 'string', required: false },
+    ];
+  }
+
+  function patchStartFields(fields: StartInputField[]) {
+    patchConfig('inputs', fields);
+  }
+
+  function nextNodes(nodeId: string) {
+    return edges
+      .filter((edge) => edge.source === nodeId)
+      .map((edge) => ({
+        edge,
+        node: nodes.find((candidate) => candidate.id === edge.target),
+      }))
+      .filter((item) => item.node !== undefined);
+  }
+
+  function addParallelNode() {
+    if (!selectedId) return;
+    const id = `llm_${Date.now().toString(36)}`;
+    const source = nodes.find((node) => node.id === selectedId);
+    const handle = source ? getWorkflowNodeHandles(source.data.nodeType)[0] : 'next';
+    const node: WorkflowFlowNode = {
+      id,
+      type: 'workflow',
+      position: {
+        x: (source?.position.x ?? 0) + 280,
+        y: (source?.position.y ?? 0) + 120,
+      },
+      data: { label: '模型调用', nodeType: 'llm', description: '', configJson: '{}' },
+    };
+    setNodes((current) => [...current, node]);
+    setEdges((current) => [
+      ...current,
+      {
+        id: `${selectedId}:${id}`,
+        source: selectedId,
+        target: id,
+        sourceHandle: handle,
+        targetHandle: 'target',
+        label: handle,
+        data: {
+          handle,
+          sourceType: source?.data.nodeType,
+          targetType: 'llm',
+        },
+      },
+    ]);
   }
 
   function readOutputs(node: WorkflowFlowNode): WorkflowOutputDecl[] {
@@ -1046,29 +1117,32 @@ export function WorkflowEditor({
                       ))}
                     </select>
                   </label>
-                  <label className="block text-xs">
-                    query
-                    <textarea
-                      value={testInputs.question}
-                      onChange={(event) =>
-                        setTestInputs((current) => ({ ...current, question: event.target.value }))
-                      }
-                      className="mt-1 w-full rounded-lg border border-blue-500 px-3 py-2 text-sm outline-none ring-2 ring-blue-100 dark:bg-zinc-950"
-                      rows={4}
-                      placeholder="输入本次测试的问题"
-                    />
-                  </label>
-                  <label className="block text-xs text-zinc-500">
-                    历史记录（可选）
-                    <textarea
-                      value={testInputs.history}
-                      onChange={(event) =>
-                        setTestInputs((current) => ({ ...current, history: event.target.value }))
-                      }
-                      className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                      rows={3}
-                    />
-                  </label>
+                  {(() => {
+                    const startNode = nodes.find((node) => node.id === startNodeId);
+                    const fields = startNode ? readStartFields(startNode) : [];
+                    return fields.map((field, index) => (
+                      <label key={field.id} className="block text-xs">
+                        {field.label}
+                        {field.required ? <span className="ml-1 text-red-500">*</span> : null}
+                        <textarea
+                          value={testInputs[field.name] ?? ''}
+                          onChange={(event) =>
+                            setTestInputs((current) => ({
+                              ...current,
+                              [field.name]: event.target.value,
+                            }))
+                          }
+                          className={`mt-1 w-full rounded-lg border px-3 py-2 text-sm outline-none dark:bg-zinc-950 ${
+                            index === 0
+                              ? 'border-blue-500 ring-2 ring-blue-100'
+                              : 'border-zinc-200 dark:border-zinc-700'
+                          }`}
+                          rows={index === 0 ? 4 : 3}
+                          placeholder={field.label}
+                        />
+                      </label>
+                    ));
+                  })()}
                   <button
                     type="button"
                     onClick={() => void runTest()}
@@ -1220,406 +1294,602 @@ export function WorkflowEditor({
         <section
           className={
             nodePanelOpen
-              ? 'pointer-events-auto fixed right-4 top-4 z-40 max-h-[calc(100vh-2rem)] w-[400px] overflow-y-auto rounded-xl border border-zinc-200 bg-white p-4 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900'
+              ? 'pointer-events-auto fixed right-4 top-4 z-40 flex max-h-[calc(100vh-2rem)] w-[560px] flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-700 dark:bg-zinc-900'
               : 'hidden'
           }
         >
-          <div className="mb-3 flex items-center justify-between gap-2">
-            <div className="flex gap-1">
-              <button
-                type="button"
-                onClick={() => setNodePanelTab('settings')}
-                className={`rounded px-2 py-1 text-xs ${
-                  nodePanelTab === 'settings'
-                    ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
-                    : 'text-zinc-500'
-                }`}
-              >
-                设置
-              </button>
-              <button
-                type="button"
-                onClick={() => setNodePanelTab('lastRun')}
-                className={`rounded px-2 py-1 text-xs ${
-                  nodePanelTab === 'lastRun'
-                    ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
-                    : 'text-zinc-500'
-                }`}
-              >
-                上次运行
-              </button>
-            </div>
-            <button
-              type="button"
-              onClick={() => setNodePanelOpen(false)}
-              className="rounded px-2 py-1 text-xs text-zinc-400 hover:text-zinc-700"
-            >
-              ×
-            </button>
-          </div>
           {selectedNode ? (
-            <div className="mt-3 space-y-2">
-              {nodePanelTab === 'settings' ? (
-                <div className="space-y-2">
-              <label className="block text-xs">
-                名称
-                <input
-                  value={selectedNode.data.label}
-                  onChange={(event) => patchNode({ label: event.target.value })}
-                  className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </label>
-              <label className="block text-xs">
-                说明
-                <textarea
-                  value={selectedNode.data.description}
-                  onChange={(event) => patchNode({ description: event.target.value })}
-                  className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-950"
-                  rows={2}
-                />
-              </label>
-              <div className="border-t border-zinc-200 pt-2 dark:border-zinc-800">
-                <div className="mb-1 text-[10px] uppercase tracking-wide text-zinc-400">
-                  {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].category}
+            <>
+              <div className="flex items-start gap-3 border-b border-zinc-200 p-4 dark:border-zinc-800">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-sm font-semibold text-white">
+                  {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].label.slice(0, 1)}
                 </div>
-                {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].fields.map((field) => {
-                  const config = readNodeConfig(selectedNode);
-                  const value = config[field.key];
-                  if (field.type === 'select') {
-                    return (
-                      <label key={field.key} className="mb-2 block text-xs">
-                        {field.label}
+                <div className="min-w-0 flex-1">
+                  <input
+                    value={selectedNode.data.label}
+                    onChange={(event) => patchNode({ label: event.target.value })}
+                    className="w-full border-b border-transparent bg-transparent text-base font-medium outline-none focus:border-blue-500"
+                  />
+                  <input
+                    value={selectedNode.data.description}
+                    onChange={(event) => patchNode({ description: event.target.value })}
+                    placeholder="添加描述..."
+                    className="mt-1 w-full border-b border-transparent bg-transparent text-xs text-zinc-400 outline-none focus:border-blue-500"
+                  />
+                </div>
+                <div className="relative flex items-center gap-1">
+                  <button
+                    type="button"
+                    title="运行此步骤"
+                    onClick={() => {
+                      setTestPanelOpen(true);
+                      setPreviewTab('input');
+                      setNodeMoreOpen(false);
+                    }}
+                    className="rounded p-1.5 text-xs text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    ▶
+                  </button>
+                  <button
+                    type="button"
+                    title="关于"
+                    onClick={() => setNodeMoreOpen((current) => !current)}
+                    className="rounded p-1.5 text-xs text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    ▤
+                  </button>
+                  <button
+                    type="button"
+                    title="更多"
+                    onClick={() => setNodeMoreOpen((current) => !current)}
+                    className="rounded p-1.5 text-xs text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    ⋯
+                  </button>
+                  <button
+                    type="button"
+                    title="关闭"
+                    onClick={() => {
+                      setNodePanelOpen(false);
+                      setNodeMoreOpen(false);
+                    }}
+                    className="rounded p-1.5 text-xs text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    ×
+                  </button>
+                  {nodeMoreOpen ? (
+                    <div className="absolute right-0 top-9 z-50 w-60 rounded-lg border border-zinc-200 bg-white p-1 text-xs shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTestPanelOpen(true);
+                          setPreviewTab('input');
+                          setNodeMoreOpen(false);
+                        }}
+                        className="block w-full rounded px-2 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                      >
+                        运行此步骤
+                      </button>
+                      <label className="block px-2 py-1.5">
+                        更改节点
                         <select
-                          value={String(value ?? field.options?.[0] ?? '')}
-                          onChange={(event) => patchConfig(field.key, event.target.value)}
-                          className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                          value={selectedNode.data.nodeType}
+                          onChange={(event) => {
+                            patchNode({ nodeType: event.target.value as AgentWorkflowNodeType });
+                            setNodeMoreOpen(false);
+                          }}
+                          className="mt-1 w-full rounded border border-zinc-200 px-1 py-1 dark:border-zinc-700 dark:bg-zinc-950"
                         >
-                          {(field.options ?? []).map((option) => (
-                            <option key={option} value={option}>
-                              {option}
+                          {NODE_TYPES.map((type) => (
+                            <option key={type} value={type}>
+                              {WORKFLOW_NODE_REGISTRY[type].label}
                             </option>
                           ))}
                         </select>
                       </label>
-                    );
-                  }
-                  if (field.type === 'textarea' || field.type === 'json') {
-                    return (
-                      <label key={field.key} className="mb-2 block text-xs">
-                        {field.label}
-                        <textarea
-                          value={typeof value === 'string' ? value : JSON.stringify(value ?? null, null, 2)}
-                          onChange={(event) => patchConfig(field.key, event.target.value)}
-                          className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                          rows={4}
-                          placeholder={field.placeholder}
-                        />
-                      </label>
-                    );
-                  }
-                  return (
-                    <label key={field.key} className="mb-2 block text-xs">
-                      {field.label}
-                      <input
-                        value={String(value ?? '')}
-                        onChange={(event) => patchConfig(field.key, event.target.value)}
-                        className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-950"
-                        placeholder={field.placeholder}
-                      />
-                    </label>
-                  );
-                })}
-              </div>
-
-              {selectedNode.data.nodeType !== 'end' && selectedNode.data.nodeType !== 'loop_end' ? (
-                <div className="rounded border border-zinc-200 p-2 dark:border-zinc-800">
-                  <div className="mb-1 text-[10px] uppercase tracking-wide text-zinc-400">
-                    错误处理
-                  </div>
-                  {(() => {
-                    const config = readNodeConfig(selectedNode);
-                    const retry = (config.retry ?? {}) as {
-                      maxAttempts?: number;
-                      delayMs?: number;
-                    };
-                    const strategy = String(config.errorStrategy ?? 'none');
-                    return (
-                      <>
-                        <label className="mb-2 block text-xs">
-                          失败策略
-                          <select
-                            value={strategy}
-                            onChange={(event) => patchConfig('errorStrategy', event.target.value)}
-                            className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                          >
-                            <option value="none">中断工作流</option>
-                            <option value="fail-branch">走 fail 分支</option>
-                            <option value="default-value">使用默认值</option>
-                          </select>
-                        </label>
-                        <div className="mb-2 grid grid-cols-2 gap-2">
-                          <label className="block text-xs">
-                            重试次数
-                            <input
-                              type="number"
-                              min={1}
-                              max={5}
-                              value={retry.maxAttempts ?? 1}
-                              onChange={(event) =>
-                                patchConfig('retry', {
-                                  ...retry,
-                                  maxAttempts: Number(event.target.value),
-                                })
-                              }
-                              className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                            />
-                          </label>
-                          <label className="block text-xs">
-                            重试间隔(ms)
-                            <input
-                              type="number"
-                              min={0}
-                              max={5000}
-                              step={100}
-                              value={retry.delayMs ?? 0}
-                              onChange={(event) =>
-                                patchConfig('retry', {
-                                  ...retry,
-                                  delayMs: Number(event.target.value),
-                                })
-                              }
-                              className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                            />
-                          </label>
-                        </div>
-                        {strategy === 'default-value' ? (
-                          <label className="block text-xs">
-                            默认值
-                            <textarea
-                              value={String(config.defaultValue ?? '')}
-                              onChange={(event) => patchConfig('defaultValue', event.target.value)}
-                              className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                              rows={2}
-                            />
-                          </label>
-                        ) : null}
-                      </>
-                    );
-                  })()}
-                </div>
-              ) : null}
-
-              {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].inputSlots?.length ? (
-                <div className="rounded border border-zinc-200 p-2 dark:border-zinc-800">
-                  <div className="mb-1 text-[10px] uppercase tracking-wide text-zinc-400">
-                    输入绑定
-                  </div>
-                  {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].inputSlots?.map((slot) => {
-                    const bindings = readBindings(selectedNode);
-                    const binding =
-                      bindings.find((item) => item.name === slot.name) ??
-                      ({ name: slot.name, mode: 'literal', value: '' } as WorkflowInputBinding);
-                    const setBinding = (patch: Partial<WorkflowInputBinding>) => {
-                      patchBindings([
-                        ...bindings.filter((item) => item.name !== slot.name),
-                        { ...binding, ...patch },
-                      ]);
-                    };
-                    return (
-                      <div key={slot.name} className="mb-2 rounded bg-zinc-50 p-2 dark:bg-zinc-950">
-                        <div className="mb-1 text-[11px]">{slot.label}</div>
-                        <div className="flex gap-1">
-                          <select
-                            value={binding.mode}
-                            onChange={(event) =>
-                              setBinding({ mode: event.target.value as WorkflowInputBinding['mode'] })
-                            }
-                            className="rounded border border-zinc-200 px-1 py-0.5 text-[10px] dark:border-zinc-700 dark:bg-zinc-900"
-                          >
-                            <option value="literal">常量</option>
-                            <option value="ref">变量</option>
-                            <option value="template">模板</option>
-                          </select>
-                          {binding.mode === 'ref' ? (
-                            <select
-                              value={binding.value}
-                              onChange={(event) => setBinding({ value: event.target.value })}
-                              className="min-w-0 flex-1 rounded border border-zinc-200 px-1 py-0.5 text-[10px] dark:border-zinc-700 dark:bg-zinc-900"
-                            >
-                              <option value="">选择变量</option>
-                              {upstreamVariables(selectedNode.id).map((variable) => (
-                                <option key={variable.ref} value={variable.ref}>
-                                  {variable.label}
-                                </option>
-                              ))}
-                            </select>
-                          ) : (
-                            <input
-                              value={binding.value}
-                              onChange={(event) => setBinding({ value: event.target.value })}
-                              className="min-w-0 flex-1 rounded border border-zinc-200 px-1 py-0.5 text-[10px] dark:border-zinc-700 dark:bg-zinc-900"
-                              placeholder={binding.mode === 'template' ? '{{state.question}}' : '值'}
-                            />
-                          )}
-                        </div>
+                      {selectedNode.id !== startNodeId ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            deleteNode(selectedNode.id);
+                            setNodeMoreOpen(false);
+                          }}
+                          className="block w-full rounded px-2 py-1.5 text-left text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
+                        >
+                          删除
+                        </button>
+                      ) : null}
+                      <div className="mt-1 border-t border-zinc-200 px-2 pt-2 text-[11px] text-zinc-400 dark:border-zinc-800">
+                        <div className="font-medium text-zinc-500">关于</div>
+                        <div className="mt-1">{WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].description}</div>
+                        <div className="mt-1">节点 ID：{selectedNode.id}</div>
                       </div>
-                    );
-                  })}
-                </div>
-              ) : null}
-
-              {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].declarableOutputs ? (
-                <div className="rounded border border-zinc-200 p-2 dark:border-zinc-800">
-                  <div className="mb-1 flex items-center justify-between">
-                    <span className="text-[10px] uppercase tracking-wide text-zinc-400">
-                      输出变量
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        patchOutputs([
-                          ...readOutputs(selectedNode),
-                          { name: `output${readOutputs(selectedNode).length + 1}`, type: 'string' },
-                        ])
-                      }
-                      className="text-[10px] text-sky-600"
-                    >
-                      + 添加
-                    </button>
-                  </div>
-                  {readOutputs(selectedNode).map((output, index) => (
-                    <div key={`${output.name}-${index}`} className="mb-1 flex gap-1">
-                      <input
-                        value={output.name}
-                        onChange={(event) =>
-                          patchOutputs(
-                            readOutputs(selectedNode).map((item, i) =>
-                              i === index ? { ...item, name: event.target.value } : item,
-                            ),
-                          )
-                        }
-                        className="min-w-0 flex-1 rounded border border-zinc-200 px-1 py-0.5 text-[10px] dark:border-zinc-700 dark:bg-zinc-900"
-                      />
-                      <select
-                        value={output.type}
-                        onChange={(event) =>
-                          patchOutputs(
-                            readOutputs(selectedNode).map((item, i) =>
-                              i === index
-                                ? { ...item, type: event.target.value as WorkflowOutputDecl['type'] }
-                                : item,
-                            ),
-                          )
-                        }
-                        className="rounded border border-zinc-200 px-1 py-0.5 text-[10px] dark:border-zinc-700 dark:bg-zinc-900"
-                      >
-                        {['string', 'number', 'boolean', 'object', 'array', 'any'].map((type) => (
-                          <option key={type} value={type}>
-                            {type}
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          patchOutputs(readOutputs(selectedNode).filter((_, i) => i !== index))
-                        }
-                        className="text-[10px] text-red-500"
-                      >
-                        ×
-                      </button>
                     </div>
-                  ))}
-                </div>
-              ) : null}
-
-              <div className="rounded border border-zinc-200 p-2 dark:border-zinc-800">
-                <div className="mb-1 text-[10px] uppercase tracking-wide text-zinc-400">
-                  可引用变量（点击复制）
-                </div>
-                <div className="flex flex-wrap gap-1">
-                  {upstreamVariables(selectedNode.id).map((variable) => (
-                    <button
-                      key={variable.ref}
-                      type="button"
-                      title={variable.label}
-                      onClick={() => void navigator.clipboard.writeText(`{{${variable.ref}}}`)}
-                      className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300"
-                    >
-                      {variable.ref}
-                    </button>
-                  ))}
+                  ) : null}
                 </div>
               </div>
-              <label className="block text-xs">
-                原始配置 JSON
-                <textarea
-                  value={selectedNode.data.configJson}
-                  onChange={(event) => patchNode({ configJson: event.target.value })}
-                  className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                  rows={4}
-                />
-              </label>
-              {selectedNode.id !== startNodeId ? (
+
+              <div className="flex gap-5 border-b border-zinc-200 px-4 text-xs dark:border-zinc-800">
                 <button
                   type="button"
-                  onClick={() => deleteNode()}
-                  className="rounded border border-red-200 px-2 py-1 text-xs text-red-600"
+                  onClick={() => setNodePanelTab('settings')}
+                  className={`border-b-2 py-2 ${
+                    nodePanelTab === 'settings'
+                      ? 'border-blue-600 text-blue-600'
+                      : 'border-transparent text-zinc-400'
+                  }`}
                 >
-                  删除节点
+                  设置
                 </button>
-              ) : null}
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  <div className="text-xs font-medium">
-                    {selectedNode.data.label} · {selectedNode.data.nodeType}
-                  </div>
-                  {selectedRunNode ? (
-                    <>
-                      <div className="rounded border border-zinc-200 p-2 text-[11px] dark:border-zinc-800">
-                        <div className="flex justify-between">
-                          <span>状态</span>
-                          <span>{selectedRunNode.status}</span>
+                <button
+                  type="button"
+                  onClick={() => setNodePanelTab('lastRun')}
+                  className={`border-b-2 py-2 ${
+                    nodePanelTab === 'lastRun'
+                      ? 'border-blue-600 text-blue-600'
+                      : 'border-transparent text-zinc-400'
+                  }`}
+                >
+                  上次运行
+                </button>
+              </div>
+
+              <div className="min-h-0 flex-1 overflow-y-auto p-4">
+                {nodePanelTab === 'settings' ? (
+                  <div className="space-y-4">
+                    {selectedNode.data.nodeType === 'start' ? (
+                      <section>
+                        <div className="mb-2 flex items-center justify-between">
+                          <span className="text-xs font-medium">输入字段</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              patchStartFields([
+                                ...readStartFields(selectedNode),
+                                {
+                                  id: `field_${Date.now().toString(36)}`,
+                                  name: `field_${readStartFields(selectedNode).length + 1}`,
+                                  label: '新字段',
+                                  type: 'string',
+                                  required: false,
+                                },
+                              ])
+                            }
+                            className="text-base leading-none text-zinc-400 hover:text-blue-600"
+                          >
+                            +
+                          </button>
                         </div>
-                        <div className="flex justify-between">
-                          <span>分支</span>
-                          <span>{selectedRunNode.branch ?? '-'}</span>
+                        <div className="space-y-2">
+                          {readStartFields(selectedNode).map((field, index) => (
+                            <div key={field.id} className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+                              <div className="flex items-center gap-2 text-xs">
+                                <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500 dark:bg-zinc-800">
+                                  x
+                                </span>
+                                <input
+                                  value={field.name}
+                                  onChange={(event) =>
+                                    patchStartFields(
+                                      readStartFields(selectedNode).map((item, i) =>
+                                        i === index ? { ...item, name: event.target.value } : item,
+                                      ),
+                                    )
+                                  }
+                                  className="w-28 border-b border-zinc-200 bg-transparent font-mono outline-none dark:border-zinc-700"
+                                />
+                                <span className="font-mono text-[11px] text-zinc-400">{field.name}</span>
+                                <label className="ml-auto flex items-center gap-1 text-[11px] text-zinc-400">
+                                  <input
+                                    type="checkbox"
+                                    checked={field.required}
+                                    onChange={(event) =>
+                                      patchStartFields(
+                                        readStartFields(selectedNode).map((item, i) =>
+                                          i === index ? { ...item, required: event.target.checked } : item,
+                                        ),
+                                      )
+                                    }
+                                  />
+                                  必填
+                                </label>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    patchStartFields(
+                                      readStartFields(selectedNode).filter((_, i) => i !== index),
+                                    )
+                                  }
+                                  className="text-zinc-400 hover:text-red-600"
+                                >
+                                  ×
+                                </button>
+                              </div>
+                              <div className="mt-2 grid grid-cols-[1fr_110px] gap-2">
+                                <input
+                                  value={field.label}
+                                  onChange={(event) =>
+                                    patchStartFields(
+                                      readStartFields(selectedNode).map((item, i) =>
+                                        i === index ? { ...item, label: event.target.value } : item,
+                                      ),
+                                    )
+                                  }
+                                  className="rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                                />
+                                <select
+                                  value={field.type}
+                                  onChange={(event) =>
+                                    patchStartFields(
+                                      readStartFields(selectedNode).map((item, i) =>
+                                        i === index
+                                          ? { ...item, type: event.target.value as WorkflowVarType }
+                                          : item,
+                                      ),
+                                    )
+                                  }
+                                  className="rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                                >
+                                  {['string', 'number', 'boolean', 'object', 'array', 'any'].map((type) => (
+                                    <option key={type} value={type}>
+                                      {type}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            </div>
+                          ))}
                         </div>
-                        <div className="flex justify-between">
-                          <span>耗时</span>
-                          <span>{selectedRunNode.durationMs}ms</span>
+                      </section>
+                    ) : null}
+
+                    {selectedNode.data.nodeType !== 'start' && WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].fields.length > 0 ? (
+                      <section>
+                        <div className="mb-2 text-xs font-medium">设置</div>
+                        <div className="space-y-2 rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+                          {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].fields.map((field) => {
+                            const config = readNodeConfig(selectedNode);
+                            const value = config[field.key];
+                            if (field.type === 'select') {
+                              return (
+                                <label key={field.key} className="block text-xs">
+                                  {field.label}
+                                  <select
+                                    value={String(value ?? field.options?.[0] ?? '')}
+                                    onChange={(event) => patchConfig(field.key, event.target.value)}
+                                    className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 dark:border-zinc-700 dark:bg-zinc-950"
+                                  >
+                                    {(field.options ?? []).map((option) => (
+                                      <option key={option} value={option}>
+                                        {option}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                              );
+                            }
+                            if (field.type === 'textarea' || field.type === 'json') {
+                              return (
+                                <label key={field.key} className="block text-xs">
+                                  {field.label}
+                                  <textarea
+                                    value={typeof value === 'string' ? value : JSON.stringify(value ?? null, null, 2)}
+                                    onChange={(event) => patchConfig(field.key, event.target.value)}
+                                    className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 font-mono text-[11px] dark:border-zinc-700 dark:bg-zinc-950"
+                                    rows={4}
+                                  />
+                                </label>
+                              );
+                            }
+                            return (
+                              <label key={field.key} className="block text-xs">
+                                {field.label}
+                                <input
+                                  value={String(value ?? '')}
+                                  onChange={(event) => patchConfig(field.key, event.target.value)}
+                                  className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 dark:border-zinc-700 dark:bg-zinc-950"
+                                />
+                              </label>
+                            );
+                          })}
                         </div>
+                      </section>
+                    ) : null}
+
+                    {selectedNode.data.nodeType !== 'start' && selectedNode.data.nodeType !== 'end' && selectedNode.data.nodeType !== 'loop_end' ? (
+                      <section>
+                        <div className="mb-2 text-xs font-medium">错误处理</div>
+                        <div className="rounded-lg border border-zinc-200 p-3 text-xs dark:border-zinc-800">
+                          {(() => {
+                            const config = readNodeConfig(selectedNode);
+                            const retry = (config.retry ?? {}) as { maxAttempts?: number; delayMs?: number };
+                            const strategy = String(config.errorStrategy ?? 'none');
+                            return (
+                              <>
+                                <label className="mb-2 block">
+                                  失败策略
+                                  <select
+                                    value={strategy}
+                                    onChange={(event) => patchConfig('errorStrategy', event.target.value)}
+                                    className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 dark:border-zinc-700 dark:bg-zinc-950"
+                                  >
+                                    <option value="none">中断工作流</option>
+                                    <option value="fail-branch">走 fail 分支</option>
+                                    <option value="default-value">使用默认值</option>
+                                  </select>
+                                </label>
+                                <div className="grid grid-cols-2 gap-2">
+                                  <label>
+                                    重试次数
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={5}
+                                      value={retry.maxAttempts ?? 1}
+                                      onChange={(event) =>
+                                        patchConfig('retry', { ...retry, maxAttempts: Number(event.target.value) })
+                                      }
+                                      className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 dark:border-zinc-700 dark:bg-zinc-950"
+                                    />
+                                  </label>
+                                  <label>
+                                    重试间隔(ms)
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      max={5000}
+                                      step={100}
+                                      value={retry.delayMs ?? 0}
+                                      onChange={(event) =>
+                                        patchConfig('retry', { ...retry, delayMs: Number(event.target.value) })
+                                      }
+                                      className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 dark:border-zinc-700 dark:bg-zinc-950"
+                                    />
+                                  </label>
+                                </div>
+                              </>
+                            );
+                          })()}
+                        </div>
+                      </section>
+                    ) : null}
+
+                    {selectedNode.data.nodeType !== 'start' && WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].inputSlots?.length ? (
+                      <section>
+                        <div className="mb-2 text-xs font-medium">输入绑定</div>
+                        <div className="space-y-2">
+                          {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].inputSlots?.map((slot) => {
+                            const bindings = readBindings(selectedNode);
+                            const binding =
+                              bindings.find((item) => item.name === slot.name) ??
+                              ({ name: slot.name, mode: 'literal', value: '' } as WorkflowInputBinding);
+                            const setBinding = (patch: Partial<WorkflowInputBinding>) => {
+                              patchBindings([
+                                ...bindings.filter((item) => item.name !== slot.name),
+                                { ...binding, ...patch },
+                              ]);
+                            };
+                            return (
+                              <div key={slot.name} className="rounded-lg border border-zinc-200 p-2 dark:border-zinc-800">
+                                <div className="mb-1 text-[11px]">{slot.label}</div>
+                                <div className="flex gap-1">
+                                  <select
+                                    value={binding.mode}
+                                    onChange={(event) => setBinding({ mode: event.target.value as WorkflowInputBinding['mode'] })}
+                                    className="rounded border border-zinc-200 px-1 py-0.5 text-[10px] dark:border-zinc-700 dark:bg-zinc-900"
+                                  >
+                                    <option value="literal">常量</option>
+                                    <option value="ref">变量</option>
+                                    <option value="template">模板</option>
+                                  </select>
+                                  {binding.mode === 'ref' ? (
+                                    <select
+                                      value={binding.value}
+                                      onChange={(event) => setBinding({ value: event.target.value })}
+                                      className="min-w-0 flex-1 rounded border border-zinc-200 px-1 py-0.5 text-[10px] dark:border-zinc-700 dark:bg-zinc-900"
+                                    >
+                                      <option value="">选择变量</option>
+                                      {upstreamVariables(selectedNode.id).map((variable) => (
+                                        <option key={variable.ref} value={variable.ref}>
+                                          {variable.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  ) : (
+                                    <input
+                                      value={binding.value}
+                                      onChange={(event) => setBinding({ value: event.target.value })}
+                                      className="min-w-0 flex-1 rounded border border-zinc-200 px-1 py-0.5 text-[10px] dark:border-zinc-700 dark:bg-zinc-900"
+                                    />
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </section>
+                    ) : null}
+
+                    {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].declarableOutputs ? (
+                      <section>
+                        <div className="mb-2 flex items-center justify-between">
+                          <span className="text-xs font-medium">输出变量</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              patchOutputs([
+                                ...readOutputs(selectedNode),
+                                { name: `output${readOutputs(selectedNode).length + 1}`, type: 'string' },
+                              ])
+                            }
+                            className="text-zinc-400 hover:text-blue-600"
+                          >
+                            +
+                          </button>
+                        </div>
+                        <div className="space-y-1">
+                          {readOutputs(selectedNode).map((output, index) => (
+                            <div key={`${output.name}-${index}`} className="flex gap-1">
+                              <input
+                                value={output.name}
+                                onChange={(event) =>
+                                  patchOutputs(
+                                    readOutputs(selectedNode).map((item, i) =>
+                                      i === index ? { ...item, name: event.target.value } : item,
+                                    ),
+                                  )
+                                }
+                                className="min-w-0 flex-1 rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                              />
+                              <select
+                                value={output.type}
+                                onChange={(event) =>
+                                  patchOutputs(
+                                    readOutputs(selectedNode).map((item, i) =>
+                                      i === index
+                                        ? { ...item, type: event.target.value as WorkflowOutputDecl['type'] }
+                                        : item,
+                                    ),
+                                  )
+                                }
+                                className="rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                              >
+                                {['string', 'number', 'boolean', 'object', 'array', 'any'].map((type) => (
+                                  <option key={type} value={type}>
+                                    {type}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  patchOutputs(readOutputs(selectedNode).filter((_, i) => i !== index))
+                                }
+                                className="text-zinc-400 hover:text-red-600"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </section>
+                    ) : null}
+
+                    <section>
+                      <div className="mb-2 text-xs font-medium">下一步</div>
+                      <p className="mb-2 text-[11px] text-zinc-400">添加此工作流程中的下一个节点</p>
+                      <div className="space-y-1">
+                        {nextNodes(selectedNode.id).map(({ edge, node }) => (
+                          <div
+                            key={edge.id}
+                            className="flex items-center gap-2 rounded-lg border border-zinc-200 p-2 text-xs dark:border-zinc-800"
+                          >
+                            <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] text-blue-600 dark:bg-blue-950/30">
+                              {edge.sourceHandle ?? 'next'}
+                            </span>
+                            <span>{node?.data.label}</span>
+                            <span className="ml-auto text-zinc-400">
+                              {node ? WORKFLOW_NODE_REGISTRY[node.data.nodeType].label : ''}
+                            </span>
+                          </div>
+                        ))}
                       </div>
-                      <details className="rounded border border-zinc-200 p-2 text-[11px] dark:border-zinc-800">
-                        <summary className="cursor-pointer">输入</summary>
-                        <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-400">
-                          {selectedRunNode.inputJson}
-                        </pre>
-                      </details>
-                      <details className="rounded border border-zinc-200 p-2 text-[11px] dark:border-zinc-800">
-                        <summary className="cursor-pointer">输出</summary>
-                        <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-400">
-                          {selectedRunNode.outputJson}
-                        </pre>
-                      </details>
-                      {selectedRunNode.error ? (
-                        <div className="rounded bg-red-50 p-2 text-[11px] text-red-600 dark:bg-red-950/30">
-                          {selectedRunNode.error}
-                        </div>
+                      {selectedNode.data.nodeType !== 'end' ? (
+                        <button
+                          type="button"
+                          onClick={addParallelNode}
+                          className="mt-2 w-full rounded-lg border border-dashed border-zinc-300 px-2 py-1.5 text-[11px] text-zinc-400 hover:border-blue-400 hover:text-blue-600 dark:border-zinc-700"
+                        >
+                          + 添加并行节点
+                        </button>
                       ) : null}
-                    </>
-                  ) : (
-                    <p className="text-xs text-zinc-400">这个节点还没有运行记录。</p>
-                  )}
-                </div>
-              )}
-            </div>
+                    </section>
+
+                    <details className="rounded-lg border border-zinc-200 p-3 text-xs dark:border-zinc-800">
+                      <summary className="cursor-pointer text-zinc-400">高级</summary>
+                      <div className="mt-2 space-y-2">
+                        <div className="text-[11px] text-zinc-400">可引用变量</div>
+                        <div className="flex flex-wrap gap-1">
+                          {upstreamVariables(selectedNode.id).map((variable) => (
+                            <button
+                              key={variable.ref}
+                              type="button"
+                              title={variable.label}
+                              onClick={() => copyText(`{{${variable.ref}}}`)}
+                              className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300"
+                            >
+                              {variable.ref}
+                            </button>
+                          ))}
+                        </div>
+                        <label className="block">
+                          原始配置 JSON
+                          <textarea
+                            value={selectedNode.data.configJson}
+                            onChange={(event) => patchNode({ configJson: event.target.value })}
+                            className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 font-mono text-[10px] dark:border-zinc-700 dark:bg-zinc-950"
+                            rows={4}
+                          />
+                        </label>
+                      </div>
+                    </details>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {selectedRunNode ? (
+                      <>
+                        <div className="grid grid-cols-3 gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-center text-xs dark:border-emerald-900 dark:bg-emerald-950/30">
+                          <div>
+                            <div className="text-zinc-400">状态</div>
+                            <div className="text-emerald-600">{selectedRunNode.status === 'done' ? '成功' : selectedRunNode.status}</div>
+                          </div>
+                          <div>
+                            <div className="text-zinc-400">运行时间</div>
+                            <div>{(selectedRunNode.durationMs / 1000).toFixed(4)}s</div>
+                          </div>
+                          <div>
+                            <div className="text-zinc-400">总 TOKEN 数</div>
+                            <div>0 tokens</div>
+                          </div>
+                        </div>
+                        {[
+                          ['输入', selectedRunNode.inputJson],
+                          ['数据处理', JSON.stringify({ branch: selectedRunNode.branch, durationMs: selectedRunNode.durationMs }, null, 2)],
+                          ['输出', selectedRunNode.outputJson],
+                        ].map(([label, text]) => (
+                          <details key={label} className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+                            <summary className="flex cursor-pointer items-center justify-between text-xs">
+                              <span>{label}</span>
+                              <button
+                                type="button"
+                                onClick={() => copyText(text)}
+                                className="text-zinc-400 hover:text-zinc-700"
+                              >
+                                复制
+                              </button>
+                            </summary>
+                            <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap text-[11px] text-zinc-500">
+                              {text}
+                            </pre>
+                          </details>
+                        ))}
+                        {selectedRunNode.error ? (
+                          <div className="rounded-lg bg-red-50 p-2 text-xs text-red-600 dark:bg-red-950/30">
+                            {selectedRunNode.error}
+                          </div>
+                        ) : null}
+                      </>
+                    ) : (
+                      <p className="text-xs text-zinc-400">这个节点还没有运行记录。</p>
+                    )}
+                  </div>
+                )}
+              </div>
+            </>
           ) : (
-            <p className="mt-2 text-xs text-zinc-400">点击画布上的节点进行配置。</p>
+            <p className="p-4 text-xs text-zinc-400">点击画布上的节点进行配置。</p>
           )}
         </section>
-
       </aside>
 
       {contextMenu ? (
