@@ -220,6 +220,9 @@ export function WorkflowEditor({
   const [testPanelOpen, setTestPanelOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [inspectOpen, setInspectOpen] = useState(false);
+  const [envOpen, setEnvOpen] = useState(false);
+  const [publishMenuOpen, setPublishMenuOpen] = useState(false);
   const [workflowStatus, setWorkflowStatus] = useState(definition.status);
   const [lastSavedAt, setLastSavedAt] = useState(definition.updatedAt);
   const [dirty, setDirty] = useState(false);
@@ -511,6 +514,20 @@ export function WorkflowEditor({
     router.refresh();
   }
 
+  function clearRuntimeState() {
+    setPreview(null);
+    setPreviewError('');
+    setRuns([]);
+    setSelectedId(null);
+    setNodePanelOpen(false);
+    setTestPanelOpen(false);
+    setSettingsOpen(false);
+    setHistoryOpen(false);
+    setInspectOpen(false);
+    setEnvOpen(false);
+    setPublishMenuOpen(false);
+  }
+
   return (
     <div className="relative h-screen w-full overflow-hidden bg-zinc-50 dark:bg-zinc-950">
       <div className="absolute left-3 top-3 z-20 flex items-center gap-2 rounded-full border border-zinc-200 bg-white/95 px-3 py-1.5 text-xs text-zinc-500 shadow-sm dark:border-zinc-700 dark:bg-zinc-900/95">
@@ -524,42 +541,91 @@ export function WorkflowEditor({
       </div>
 
       <div className="absolute right-3 top-3 z-20 flex items-center gap-2">
-        <button
-          type="button"
-          onClick={() => setTestPanelOpen(true)}
-          title="测试运行 (Alt+R)"
-          className="flex items-center gap-1 rounded-full border border-sky-200 bg-white px-3 py-1.5 text-xs text-sky-600 shadow-sm dark:border-sky-900 dark:bg-zinc-900"
-        >
-          <span>▶</span>
-          <span>测试运行</span>
-          <span className="text-[10px] text-zinc-400">Alt R</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setSettingsOpen((current) => !current)}
-          title="工作流设置"
-          className="rounded-full border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-500 shadow-sm dark:border-zinc-700 dark:bg-zinc-900"
-        >
-          ≡
-        </button>
-        <button
-          type="button"
-          onClick={() => void save(false)}
-          disabled={saving}
-          title="保存"
-          className="rounded-full border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-500 shadow-sm disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
-        >
-          ▣
-        </button>
-        <button
-          type="button"
-          onClick={() => void save(true)}
-          disabled={saving}
-          title="应用"
-          className="rounded-full bg-blue-600 px-3 py-1.5 text-xs text-white shadow-sm disabled:opacity-50"
-        >
-          应用 ▾
-        </button>
+        <div className="flex items-center rounded-full border border-zinc-200 bg-white shadow-sm dark:border-zinc-700 dark:bg-zinc-900">
+          <button
+            type="button"
+            onClick={() => setTestPanelOpen(true)}
+            title="测试运行 (Alt+R)"
+            className="flex items-center gap-1 rounded-l-full px-3 py-1.5 text-xs text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/30"
+          >
+            <span>▶</span>
+            <span>测试运行</span>
+            <span className="text-[10px] text-zinc-400">Alt R</span>
+          </button>
+          <div className="h-4 w-px bg-zinc-200 dark:bg-zinc-700" />
+          <button
+            type="button"
+            onClick={() => setInspectOpen((current) => !current)}
+            title="变量检查"
+            className="px-2 py-1.5 text-xs text-zinc-500 hover:text-zinc-800"
+          >
+            ◴
+          </button>
+          <button
+            type="button"
+            onClick={() => setSettingsOpen((current) => !current)}
+            title="工作流设置"
+            className="rounded-r-full px-2 py-1.5 text-xs text-zinc-500 hover:text-zinc-800"
+          >
+            ≡
+          </button>
+        </div>
+
+        <div className="flex items-center rounded-full border border-zinc-200 bg-white shadow-sm dark:border-zinc-700 dark:bg-zinc-900">
+          <button
+            type="button"
+            onClick={() => setEnvOpen((current) => !current)}
+            title="环境变量"
+            className="rounded-l-full px-2.5 py-1.5 text-[11px] font-semibold text-zinc-500 hover:text-zinc-800"
+          >
+            ENV
+          </button>
+          <div className="h-4 w-px bg-zinc-200 dark:bg-zinc-700" />
+          <button
+            type="button"
+            onClick={clearRuntimeState}
+            title="清除调试状态"
+            className="rounded-r-full px-2 py-1.5 text-xs text-zinc-500 hover:text-red-600"
+          >
+            ⊠
+          </button>
+        </div>
+
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => setPublishMenuOpen((current) => !current)}
+            title="发布"
+            className="flex items-center gap-1 rounded-full bg-blue-600 px-3 py-1.5 text-xs text-white shadow-sm"
+          >
+            发布 ▾
+          </button>
+          {publishMenuOpen ? (
+            <div className="absolute right-0 top-9 z-50 w-40 rounded-lg border border-zinc-200 bg-white p-1 text-xs shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
+              <button
+                type="button"
+                onClick={() => {
+                  setPublishMenuOpen(false);
+                  void save(false);
+                }}
+                className="block w-full rounded px-2 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                保存
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPublishMenuOpen(false);
+                  void save(true);
+                }}
+                className="block w-full rounded px-2 py-1.5 text-left text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/30"
+              >
+                发布并应用
+              </button>
+            </div>
+          ) : null}
+        </div>
+
         <button
           type="button"
           onClick={() => {
@@ -572,6 +638,44 @@ export function WorkflowEditor({
           ↺
         </button>
       </div>
+
+        {inspectOpen ? (
+          <div className="absolute right-3 top-11 z-50 w-80 rounded-lg border border-zinc-200 bg-white p-3 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-xs font-medium">变量检查</span>
+              <button
+                type="button"
+                onClick={() => setInspectOpen(false)}
+                className="text-xs text-zinc-400"
+              >
+                ×
+              </button>
+            </div>
+            {preview ? (
+              <pre className="max-h-72 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-500">
+                {JSON.stringify(preview.variables, null, 2)}
+              </pre>
+            ) : (
+              <p className="text-xs text-zinc-400">运行测试后查看变量快照。</p>
+            )}
+          </div>
+        ) : null}
+
+        {envOpen ? (
+          <div className="absolute right-3 top-11 z-50 w-72 rounded-lg border border-zinc-200 bg-white p-3 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-xs font-medium">环境变量</span>
+              <button
+                type="button"
+                onClick={() => setEnvOpen(false)}
+                className="text-xs text-zinc-400"
+              >
+                ×
+              </button>
+            </div>
+            <p className="text-xs text-zinc-400">当前工作流还没有环境变量。</p>
+          </div>
+        ) : null}
 
         {settingsOpen ? (
           <div className="absolute right-3 top-11 z-50 w-72 rounded-lg border border-zinc-200 bg-white p-3 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
