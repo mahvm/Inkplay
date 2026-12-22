@@ -510,8 +510,8 @@ export function WorkflowEditor({
       return value as StartInputField[];
     }
     return [
-      { id: 'question', name: 'question', label: '用户问题', type: 'string', required: true },
-      { id: 'history', name: 'history', label: '历史记录', type: 'string', required: false },
+      { id: 'question', name: 'question', label: 'question', type: 'string', required: true },
+      { id: 'history', name: 'history', label: 'history', type: 'string', required: false },
     ];
   }
 
@@ -2182,9 +2182,17 @@ export function WorkflowEditor({
                 变量名称
                 <input
                   value={variableDraft.name}
-                  onChange={(event) =>
-                    setVariableDraft((current) => ({ ...current, name: event.target.value }))
-                  }
+                  onChange={(event) => {
+                    const nextName = event.target.value;
+                    setVariableDraft((current) => ({
+                      ...current,
+                      name: nextName,
+                      label:
+                        current.label === '' || current.label === current.name
+                          ? nextName
+                          : current.label,
+                    }));
+                  }}
                   placeholder="请输入"
                   className="mt-1 w-full rounded-lg bg-zinc-100 px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-blue-200 dark:bg-zinc-800"
                 />
