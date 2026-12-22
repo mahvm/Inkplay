@@ -215,6 +215,7 @@ export function WorkflowEditor({
     variables: Record<string, unknown>;
   } | null>(null);
   const [previewError, setPreviewError] = useState('');
+  const [testPanelOpen, setTestPanelOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -459,7 +460,7 @@ export function WorkflowEditor({
   }
 
   return (
-    <div className="grid min-h-[70vh] gap-4 lg:grid-cols-[1fr_320px]">
+    <div className="min-h-[70vh]">
       <div className="flex min-h-[70vh] flex-col gap-3 rounded-xl border border-zinc-200 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-900">
         <div className="flex flex-wrap items-center gap-2">
           <input
@@ -494,6 +495,13 @@ export function WorkflowEditor({
             className="rounded-lg bg-zinc-900 px-2 py-1 text-xs text-white disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
           >
             保存并应用
+          </button>
+          <button
+            type="button"
+            onClick={() => setTestPanelOpen(true)}
+            className="ml-auto rounded-lg bg-sky-600 px-2 py-1 text-xs text-white"
+          >
+            测试运行
           </button>
           {message ? <span className="text-xs text-emerald-600">{message}</span> : null}
         </div>
@@ -537,10 +545,22 @@ export function WorkflowEditor({
         </div>
       </div>
 
-      <aside className="space-y-4 rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
-        <section className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
-          <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">测试运行</h2>
-          <div className="mt-2 space-y-2">
+      <aside className="pointer-events-none fixed right-0 top-0 z-30 h-screen w-[400px]">
+        {testPanelOpen ? (
+          <section className="pointer-events-auto h-full overflow-y-auto border-l border-zinc-200 bg-white p-4 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">
+                测试运行
+              </h2>
+              <button
+                type="button"
+                onClick={() => setTestPanelOpen(false)}
+                className="rounded px-2 py-1 text-xs text-zinc-400 hover:text-zinc-700"
+              >
+                ×
+              </button>
+            </div>
+            <div className="space-y-2">
             <label className="block text-xs">
               测试智能体
               <select
@@ -624,12 +644,13 @@ export function WorkflowEditor({
               </div>
             ) : null}
           </div>
-        </section>
+          </section>
+        ) : null}
 
         <section
           className={
             nodePanelOpen
-              ? 'fixed right-4 top-4 z-40 max-h-[calc(100vh-2rem)] w-[400px] overflow-y-auto rounded-xl border border-zinc-200 bg-white p-4 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900'
+              ? 'pointer-events-auto fixed right-4 top-4 z-40 max-h-[calc(100vh-2rem)] w-[400px] overflow-y-auto rounded-xl border border-zinc-200 bg-white p-4 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900'
               : 'hidden'
           }
         >
@@ -1029,107 +1050,6 @@ export function WorkflowEditor({
           )}
         </section>
 
-        <section>
-          <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">连线分支</h2>
-          <div className="mt-2 max-h-40 space-y-1 overflow-y-auto">
-            {edges.map((edge) => (
-              <div key={edge.id} className="flex items-center gap-2 text-[11px]">
-                <span className="flex-1 truncate text-zinc-500">
-                  {edge.source} → {edge.target}
-                </span>
-                <select
-                  value={String(edge.data?.handle ?? 'next')}
-                  onChange={(event) => patchEdge(edge.id, event.target.value)}
-                  className="rounded border border-zinc-200 px-1 py-0.5 dark:border-zinc-700 dark:bg-zinc-950"
-                >
-                  {getWorkflowNodeHandles(
-                    nodes.find((node) => node.id === edge.source)?.data.nodeType ?? 'start',
-                  ).map((handle) => (
-                    <option key={handle} value={handle}>
-                      {handle}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        <section>
-          <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">绑定智能体</h2>
-          <div className="mt-2 flex gap-2">
-            <select
-              value={boundAgentId}
-              onChange={(event) => setBoundAgentId(event.target.value)}
-              className="min-w-0 flex-1 rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-            >
-              <option value="">选择智能体</option>
-              {agents.map((agent) => (
-                <option key={agent.id} value={agent.id}>
-                  {agent.name}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={() => void bind()}
-              className="rounded border px-2 py-1 text-xs"
-            >
-              绑定
-            </button>
-          </div>
-        </section>
-
-        <section>
-          <div className="flex items-center justify-between">
-            <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">运行轨迹</h2>
-            <button
-              type="button"
-              onClick={() => void loadRuns()}
-              className="text-[11px] text-zinc-400 hover:text-zinc-700"
-            >
-              刷新
-            </button>
-          </div>
-          <div className="mt-2 max-h-96 space-y-2 overflow-y-auto">
-            {runs.length === 0 ? (
-              <p className="text-xs text-zinc-400">还没有运行记录。</p>
-            ) : (
-              runs.map((run) => (
-                <details key={run.id} className="rounded border border-zinc-200 p-2 text-[11px] dark:border-zinc-800">
-                  <summary className="cursor-pointer">
-                    第 {run.turnNo} 轮 · {run.agentId.slice(0, 6)} · {run.status} ·{' '}
-                    {new Date(run.startedAt).toLocaleTimeString('zh-CN')}
-                  </summary>
-                  <div className="mt-2 space-y-1">
-                    {run.nodes.map((node, index) => (
-                      <div key={`${node.nodeId}-${index}`} className="rounded bg-zinc-50 p-1 dark:bg-zinc-950">
-                        <div className="flex justify-between gap-2">
-                          <span>{node.nodeType}</span>
-                          <span className="text-zinc-400">
-                            {node.status} · {node.durationMs}ms
-                            {node.branch ? ` · ${node.branch}` : ''}
-                          </span>
-                        </div>
-                        {node.error ? <div className="text-red-500">{node.error}</div> : null}
-                        {node.inputJson && node.inputJson !== '{}' ? (
-                          <pre className="mt-1 max-h-16 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-400">
-                            输入 {node.inputJson}
-                          </pre>
-                        ) : null}
-                        {node.outputJson ? (
-                          <pre className="mt-1 max-h-20 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-400">
-                            {node.outputJson}
-                          </pre>
-                        ) : null}
-                      </div>
-                    ))}
-                  </div>
-                </details>
-              ))
-            )}
-          </div>
-        </section>
       </aside>
 
       {contextMenu ? (
