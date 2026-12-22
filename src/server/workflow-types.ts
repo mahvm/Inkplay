@@ -79,6 +79,13 @@ export interface WorkflowNodeField {
   placeholder?: string;
 }
 
+export interface WorkflowInputSlot {
+  name: string;
+  label: string;
+  type: WorkflowVarType;
+  required?: boolean;
+}
+
 export interface WorkflowNodeDefinition {
   label: string;
   category: '基础' | '模型' | '工具' | '逻辑' | '变量' | '兼容节点';
@@ -86,6 +93,8 @@ export interface WorkflowNodeDefinition {
   handles: string[];
   outputs: WorkflowVariable[];
   fields: WorkflowNodeField[];
+  inputSlots?: WorkflowInputSlot[];
+  declarableOutputs?: boolean;
 }
 
 export const WORKFLOW_NODE_REGISTRY: Record<
@@ -104,6 +113,11 @@ export const WORKFLOW_NODE_REGISTRY: Record<
     fields: [
       { key: 'inputs', label: '输入变量（JSON 数组）', type: 'json', placeholder: '[]' },
     ],
+    inputSlots: [
+      { name: 'question', label: '用户问题', type: 'string', required: true },
+      { name: 'history', label: '历史记录', type: 'string' },
+    ],
+    declarableOutputs: true,
   },
   llm: {
     label: '模型调用',
@@ -118,6 +132,11 @@ export const WORKFLOW_NODE_REGISTRY: Record<
       { key: 'prompt', label: '追加提示词', type: 'textarea' },
       { key: 'toolChoice', label: '工具选择', type: 'select', options: ['auto', 'none', 'required'] },
     ],
+    inputSlots: [
+      { name: 'prompt', label: '追加提示词', type: 'string' },
+      { name: 'question', label: '用户问题', type: 'string' },
+    ],
+    declarableOutputs: true,
   },
   tool: {
     label: '工具调用',
@@ -129,6 +148,11 @@ export const WORKFLOW_NODE_REGISTRY: Record<
       { key: 'toolName', label: '工具名称', type: 'text' },
       { key: 'args', label: '参数（JSON）', type: 'json', placeholder: '{}' },
     ],
+    inputSlots: [
+      { name: 'toolName', label: '工具名称', type: 'string' },
+      { name: 'args', label: '参数', type: 'object' },
+    ],
+    declarableOutputs: true,
   },
   condition: {
     label: '条件分支',
@@ -139,6 +163,7 @@ export const WORKFLOW_NODE_REGISTRY: Record<
     fields: [
       { key: 'expression', label: '表达式', type: 'text', placeholder: 'state.step < 3' },
     ],
+    inputSlots: [{ name: 'expression', label: '判断表达式', type: 'string' }],
   },
   template: {
     label: '模板转换',
@@ -150,6 +175,8 @@ export const WORKFLOW_NODE_REGISTRY: Record<
       { key: 'template', label: '模板', type: 'textarea', placeholder: '{{state.question}}' },
       { key: 'outputKey', label: '输出变量名', type: 'text' },
     ],
+    inputSlots: [{ name: 'template', label: '模板', type: 'string' }],
+    declarableOutputs: true,
   },
   assigner: {
     label: '变量赋值',
@@ -160,6 +187,7 @@ export const WORKFLOW_NODE_REGISTRY: Record<
     fields: [
       { key: 'assignments', label: '赋值（JSON 数组）', type: 'json', placeholder: '[{"key":"x","value":1}]' },
     ],
+    inputSlots: [{ name: 'assignments', label: '赋值规则', type: 'array' }],
   },
   knowledge_retrieval: {
     label: '资料检索',
@@ -171,6 +199,8 @@ export const WORKFLOW_NODE_REGISTRY: Record<
       { key: 'query', label: '查询词模板', type: 'textarea', placeholder: '{{state.question}}' },
       { key: 'limit', label: '结果条数', type: 'text' },
     ],
+    inputSlots: [{ name: 'query', label: '查询词', type: 'string' }],
+    declarableOutputs: true,
   },
   http_request: {
     label: 'HTTP 请求',
@@ -184,6 +214,12 @@ export const WORKFLOW_NODE_REGISTRY: Record<
       { key: 'headers', label: '请求头（JSON）', type: 'json', placeholder: '{}' },
       { key: 'body', label: '请求体', type: 'textarea' },
     ],
+    inputSlots: [
+      { name: 'url', label: 'URL', type: 'string' },
+      { name: 'headers', label: '请求头', type: 'object' },
+      { name: 'body', label: '请求体', type: 'string' },
+    ],
+    declarableOutputs: true,
   },
   question_classifier: {
     label: '问题分类',
@@ -198,6 +234,11 @@ export const WORKFLOW_NODE_REGISTRY: Record<
       { key: 'query', label: '问题模板', type: 'textarea', placeholder: '{{state.question}}' },
       { key: 'classes', label: '分类规则（JSON）', type: 'json', placeholder: '[{"id":"plot","keywords":["剧情","角色"]}]' },
     ],
+    inputSlots: [
+      { name: 'query', label: '问题', type: 'string' },
+      { name: 'classes', label: '分类规则', type: 'array' },
+    ],
+    declarableOutputs: true,
   },
   parameter_extractor: {
     label: '参数提取',
@@ -208,6 +249,10 @@ export const WORKFLOW_NODE_REGISTRY: Record<
     fields: [
       { key: 'query', label: '问题模板', type: 'textarea', placeholder: '{{state.question}}' },
       { key: 'parameters', label: '参数规则（JSON）', type: 'json', placeholder: '[{"key":"name","pattern":"(.+)"}]' },
+    ],
+    inputSlots: [
+      { name: 'query', label: '问题', type: 'string' },
+      { name: 'parameters', label: '参数规则', type: 'array' },
     ],
   },
   code: {
@@ -220,6 +265,8 @@ export const WORKFLOW_NODE_REGISTRY: Record<
       { key: 'template', label: '模板', type: 'textarea' },
       { key: 'outputKey', label: '输出变量名', type: 'text' },
     ],
+    inputSlots: [{ name: 'template', label: '模板', type: 'string' }],
+    declarableOutputs: true,
   },
   loop_start: {
     label: '循环开始',
@@ -250,6 +297,7 @@ export const WORKFLOW_NODE_REGISTRY: Record<
     fields: [
       { key: 'outputs', label: '输出映射（JSON）', type: 'json', placeholder: '{}' },
     ],
+    declarableOutputs: true,
   },
   answer: {
     label: '回答',
@@ -258,6 +306,8 @@ export const WORKFLOW_NODE_REGISTRY: Record<
     handles: ['next'],
     outputs: [],
     fields: [{ key: 'answer', label: '回答模板', type: 'textarea' }],
+    inputSlots: [{ name: 'answer', label: '回答模板', type: 'string' }],
+    declarableOutputs: true,
   },
 };
 

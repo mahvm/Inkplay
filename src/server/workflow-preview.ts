@@ -7,6 +7,13 @@ import {
   type AgentWorkflowNodeType,
 } from './workflow-types.ts';
 import { parseWorkflowDsl } from './workflow.ts';
+import {
+  applyOutputDeclarations,
+  evaluateWorkflowExpression,
+  interpolateWorkflowTemplate,
+  readWorkflowPath,
+  resolveInputBindings,
+} from './workflow-variables.ts';
 
 export interface WorkflowPreviewStep {
   nodeId: string;
@@ -23,73 +30,9 @@ export interface WorkflowPreviewResult {
   steps: WorkflowPreviewStep[];
 }
 
-function readPath(root: unknown, path: string): unknown {
-  let value: unknown = root;
-  for (const key of path.split('.')) {
-    if (!value || typeof value !== 'object') return undefined;
-    value = (value as Record<string, unknown>)[key];
-  }
-  return value;
-}
-
-function parseValue(raw: string): unknown {
-  const text = raw.trim();
-  if (text === 'true') return true;
-  if (text === 'false') return false;
-  if (text === 'null') return null;
-  if (/^-?\d+(\.\d+)?$/.test(text)) return Number(text);
-  if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
-    return text.slice(1, -1);
-  }
-  return text;
-}
-
-function interpolate(text: string, variables: Record<string, unknown>): string {
-  return text.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_match, path: string) => {
-    const value = path.startsWith('state.')
-      ? readPath(variables.state, path.slice(6))
-      : path.startsWith('vars.')
-        ? readPath(variables, path.slice(5))
-        : readPath(variables, path);
-    return value === undefined || value === null ? '' : String(value);
-  });
-}
-
-function evaluateExpression(expression: string, variables: Record<string, unknown>): boolean {
-  const text = String(expression ?? '').trim();
-  if (!text || text === 'true') return true;
-  if (text === 'false') return false;
-  const match = text.match(
-    /^(state\.[\w.]+|vars\.[\w.]+)\s*(===|==|!==|!=|>=|<=|>|<)\s*(.+)$/,
-  );
-  if (!match) return false;
-  const left =
-    match[1].startsWith('state.')
-      ? readPath(variables.state, match[1].slice(6))
-      : readPath(variables, match[1].slice(5));
-  const operator = match[2];
-  const right = parseValue(match[3]);
-  switch (operator) {
-    case '===':
-      return left === right;
-    case '==':
-      return String(left) === String(right);
-    case '!==':
-      return left !== right;
-    case '!=':
-      return String(left) !== String(right);
-    case '>=':
-      return Number(left) >= Number(right);
-    case '<=':
-      return Number(left) <= Number(right);
-    case '>':
-      return Number(left) > Number(right);
-    case '<':
-      return Number(left) < Number(right);
-    default:
-      return false;
-  }
-}
+const readPath = readWorkflowPath;
+const interpolate = interpolateWorkflowTemplate;
+const evaluateExpression = evaluateWorkflowExpression;
 
 export async function runWorkflowPreview(input: {
   dsl: AgentWorkflowDsl;
@@ -122,6 +65,7 @@ export async function runWorkflowPreview(input: {
     if (node.type === 'end') break;
 
     const startedAt = Date.now();
+    const inputs = resolveInputBindings(node, variables);
     let branch = 'next';
     let output: Record<string, unknown> = {};
 
@@ -130,8 +74,10 @@ export async function runWorkflowPreview(input: {
         output = { ...(variables.state as Record<string, unknown>) };
         break;
       case 'llm': {
-        const prompt = interpolate(String(node.config?.prompt ?? ''), variables);
-        const question = String((variables.state as Record<string, unknown>).question ?? '');
+        const prompt = String(inputs.prompt ?? interpolate(String(node.config?.prompt ?? ''), variables));
+        const question = String(
+          inputs.question ?? (variables.state as Record<string, unknown>).question ?? '',
+        );
         const messages: ChatTurn[] = [
           { role: 'system', content: prompt || '请直接回答问题。' },
           { role: 'user', content: question },
@@ -148,13 +94,16 @@ export async function runWorkflowPreview(input: {
         break;
       }
       case 'condition':
-        branch = evaluateExpression(String(node.config?.expression ?? 'true'), variables)
+        branch = evaluateExpression(
+          String(inputs.expression ?? node.config?.expression ?? 'true'),
+          variables,
+        )
           ? 'true'
           : 'false';
         output = { branch };
         break;
       case 'template': {
-        const text = interpolate(String(node.config?.template ?? ''), variables);
+        const text = String(inputs.template ?? interpolate(String(node.config?.template ?? ''), variables));
         const key = String(node.config?.outputKey ?? node.id);
         output = { text };
         variables[key] = output;
@@ -163,9 +112,10 @@ export async function runWorkflowPreview(input: {
       case 'assigner': {
         let assignments: { key: string; value: unknown }[] = [];
         try {
-          assignments = JSON.parse(
+          const parsed = inputs.assignments ?? JSON.parse(
             interpolate(String(node.config?.assignments ?? '[]'), variables),
-          ) as { key: string; value: unknown }[];
+          ) as unknown;
+          assignments = Array.isArray(parsed) ? (parsed as { key: string; value: unknown }[]) : [];
         } catch {
           assignments = [];
         }
@@ -176,19 +126,20 @@ export async function runWorkflowPreview(input: {
         break;
       }
       case 'code': {
-        const text = interpolate(String(node.config?.template ?? ''), variables);
+        const text = String(inputs.template ?? interpolate(String(node.config?.template ?? ''), variables));
         const key = String(node.config?.outputKey ?? node.id);
         output = { result: text };
         variables[key] = output;
         break;
       }
       case 'question_classifier': {
-        const query = interpolate(String(node.config?.query ?? '{{state.question}}'), variables);
+        const query = String(inputs.query ?? interpolate(String(node.config?.query ?? '{{state.question}}'), variables));
         let classes: { id: string; keywords?: string[] }[] = [];
         try {
-          classes = JSON.parse(
+          const parsed = inputs.classes ?? JSON.parse(
             interpolate(String(node.config?.classes ?? '[]'), variables),
-          ) as { id: string; keywords?: string[] }[];
+          ) as unknown;
+          classes = Array.isArray(parsed) ? (parsed as { id: string; keywords?: string[] }[]) : [];
         } catch {
           classes = [];
         }
@@ -201,12 +152,13 @@ export async function runWorkflowPreview(input: {
         break;
       }
       case 'parameter_extractor': {
-        const query = interpolate(String(node.config?.query ?? '{{state.question}}'), variables);
+        const query = String(inputs.query ?? interpolate(String(node.config?.query ?? '{{state.question}}'), variables));
         let parameters: { key: string; pattern: string }[] = [];
         try {
-          parameters = JSON.parse(
+          const parsed = inputs.parameters ?? JSON.parse(
             interpolate(String(node.config?.parameters ?? '[]'), variables),
-          ) as { key: string; pattern: string }[];
+          ) as unknown;
+          parameters = Array.isArray(parsed) ? (parsed as { key: string; pattern: string }[]) : [];
         } catch {
           parameters = [];
         }
@@ -224,16 +176,14 @@ export async function runWorkflowPreview(input: {
       case 'http_request': {
         let headers: Record<string, string> = {};
         try {
-          headers = JSON.parse(interpolate(String(node.config?.headers ?? '{}'), variables)) as Record<
-            string,
-            string
-          >;
+          const parsed = inputs.headers ?? JSON.parse(interpolate(String(node.config?.headers ?? '{}'), variables)) as unknown;
+          headers = typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, string>) : {};
         } catch {
           headers = {};
         }
         const method = String(node.config?.method ?? 'GET').toUpperCase();
-        const url = interpolate(String(node.config?.url ?? ''), variables);
-        const body = interpolate(String(node.config?.body ?? ''), variables);
+        const url = String(inputs.url ?? interpolate(String(node.config?.url ?? ''), variables));
+        const body = String(inputs.body ?? interpolate(String(node.config?.body ?? ''), variables));
         const res = await fetch(url, {
           method,
           headers,
@@ -245,7 +195,7 @@ export async function runWorkflowPreview(input: {
         break;
       }
       case 'answer': {
-        answer = interpolate(String(node.config?.answer ?? ''), variables);
+        answer = String(inputs.answer ?? interpolate(String(node.config?.answer ?? ''), variables));
         output = { answer };
         break;
       }
@@ -256,6 +206,10 @@ export async function runWorkflowPreview(input: {
         throw new Error(`测试运行暂不支持节点类型：${WORKFLOW_NODE_REGISTRY[node.type].label}`);
       default:
         throw new Error(`测试运行不支持节点类型：${node.type}`);
+    }
+
+    if (WORKFLOW_NODE_REGISTRY[node.type]?.declarableOutputs || node.config?.outputs) {
+      output = applyOutputDeclarations(node, output, variables);
     }
 
     steps.push({

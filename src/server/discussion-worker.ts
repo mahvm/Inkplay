@@ -2,11 +2,19 @@ import { END, START, StateGraph } from '@langchain/langgraph';
 import { nowIso } from './db.ts';
 import {
   DEFAULT_AGENT_WORKFLOW,
+  WORKFLOW_NODE_REGISTRY,
   type AgentWorkflowDsl,
   type AgentWorkflowEdge,
   type AgentWorkflowNode,
   type WorkflowNodeRunEvent,
 } from './workflow-types.ts';
+import {
+  applyOutputDeclarations,
+  evaluateWorkflowExpression,
+  interpolateWorkflowTemplate,
+  readWorkflowPath,
+  resolveInputBindings,
+} from './workflow-variables.ts';
 import { z } from 'zod';
 import {
   type ChatToolCall,
@@ -2409,72 +2417,16 @@ function buildAgentGraph(deps: AgentGraphDeps) {
     state: AgentState,
   ) => Promise<Partial<AgentState>> | Partial<AgentState>;
 
-  const readExpressionPath = (root: unknown, path: string): unknown => {
-    let value: unknown = root;
-    for (const key of path.split('.')) {
-      if (!value || typeof value !== 'object') return undefined;
-      value = (value as Record<string, unknown>)[key];
-    }
-    return value;
-  };
+  const readExpressionPath = (root: unknown, path: string): unknown => readWorkflowPath(root, path);
 
-  const parseExpressionValue = (raw: string): unknown => {
-    const text = raw.trim();
-    if (text === 'true') return true;
-    if (text === 'false') return false;
-    if (text === 'null') return null;
-    if (/^-?\d+(\.\d+)?$/.test(text)) return Number(text);
-    if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
-      return text.slice(1, -1);
-    }
-    return text;
-  };
-
-  const evaluateExpression = (expression: string, state: AgentState): boolean => {
-    const text = String(expression ?? '').trim();
-    if (!text || text === 'true') return true;
-    if (text === 'false') return false;
-    const match = text.match(
-      /^(state\.[\w.]+|vars\.[\w.]+)\s*(===|==|!==|!=|>=|<=|>|<)\s*(.+)$/,
-    );
-    if (!match) return false;
-    const left =
-      match[1].startsWith('state.')
-        ? readExpressionPath(state, match[1].slice(6))
-        : readExpressionPath(state.workflowVars, match[1].slice(5));
-    const operator = match[2];
-    const right = parseExpressionValue(match[3]);
-    switch (operator) {
-      case '===':
-        return left === right;
-      case '==':
-        return String(left) === String(right);
-      case '!==':
-        return left !== right;
-      case '!=':
-        return String(left) !== String(right);
-      case '>=':
-        return Number(left) >= Number(right);
-      case '<=':
-        return Number(left) <= Number(right);
-      case '>':
-        return Number(left) > Number(right);
-      case '<':
-        return Number(left) < Number(right);
-      default:
-        return false;
-    }
-  };
+  const evaluateExpression = (expression: string, state: AgentState): boolean =>
+    evaluateWorkflowExpression(expression, { state, vars: state.workflowVars });
 
   const interpolateTemplate = (text: string, state: AgentState): string =>
-    text.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_match, path: string) => {
-      const value = path.startsWith('state.')
-        ? readExpressionPath(state, path.slice(6))
-        : path.startsWith('vars.')
-          ? readExpressionPath(state.workflowVars, path.slice(5))
-          : readExpressionPath(state.workflowVars, path);
-      return value === undefined || value === null ? '' : String(value);
-    });
+    interpolateWorkflowTemplate(text, { state, vars: state.workflowVars });
+
+  const nodeInputs = (node: AgentWorkflowNode, state: AgentState): Record<string, unknown> =>
+    resolveInputBindings(node, { state, vars: state.workflowVars });
 
   const loopDecision = (node: AgentWorkflowNode, state: AgentState) => {
     const key = `__loop_${node.id}`;
@@ -2500,7 +2452,8 @@ function buildAgentGraph(deps: AgentGraphDeps) {
   const handlers: Record<string, WorkflowNodeHandler> = {
     start: () => ({ phase: 'next' as const }),
     llm: async (node, state) => {
-      const prompt = interpolateTemplate(String(node.config?.prompt ?? ''), state);
+      const inputs = nodeInputs(node, state);
+      const prompt = String(inputs.prompt ?? interpolateTemplate(String(node.config?.prompt ?? ''), state));
       const turns = prompt
         ? [...state.turns, { role: 'system', content: prompt } as (typeof state.turns)[number]]
         : state.turns;
@@ -2526,15 +2479,15 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       };
     },
     tool: async (node, state) => {
-      const toolName = String(node.config?.toolName ?? '').trim();
+      const inputs = nodeInputs(node, state);
+      const toolName = String(inputs.toolName ?? node.config?.toolName ?? '').trim();
       let calls = state.pendingToolCalls as ChatToolCall[];
       if (calls.length === 0 && toolName) {
         let args: Record<string, unknown> = {};
         try {
-          args = JSON.parse(interpolateTemplate(String(node.config?.args ?? '{}'), state)) as Record<
-            string,
-            unknown
-          >;
+          const raw = interpolateTemplate(String(node.config?.args ?? '{}'), state);
+          const parsed = inputs.args ?? JSON.parse(raw) as unknown;
+          args = typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : {};
         } catch {
           args = {};
         }
@@ -2567,13 +2520,17 @@ function buildAgentGraph(deps: AgentGraphDeps) {
         },
       };
     },
-    condition: (node, state) => ({
-      phase: evaluateExpression(String(node.config?.expression ?? 'true'), state)
-        ? ('true' as const)
-        : ('false' as const),
-    }),
+    condition: (node, state) => {
+      const inputs = nodeInputs(node, state);
+      return {
+        phase: evaluateExpression(String(inputs.expression ?? node.config?.expression ?? 'true'), state)
+          ? ('true' as const)
+          : ('false' as const),
+      };
+    },
     template: (node, state) => {
-      const text = interpolateTemplate(String(node.config?.template ?? ''), state);
+      const inputs = nodeInputs(node, state);
+      const text = String(inputs.template ?? interpolateTemplate(String(node.config?.template ?? ''), state));
       const key = String(node.config?.outputKey ?? node.id);
       return {
         phase: 'next' as const,
@@ -2581,11 +2538,13 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       };
     },
     assigner: (node, state) => {
+      const inputs = nodeInputs(node, state);
       let assignments: { key: string; value: unknown }[] = [];
       try {
-        assignments = JSON.parse(
+        const parsed = inputs.assignments ?? JSON.parse(
           interpolateTemplate(String(node.config?.assignments ?? '[]'), state),
-        ) as { key: string; value: unknown }[];
+        ) as unknown;
+        assignments = Array.isArray(parsed) ? (parsed as { key: string; value: unknown }[]) : [];
       } catch {
         assignments = [];
       }
@@ -2598,7 +2557,8 @@ function buildAgentGraph(deps: AgentGraphDeps) {
     knowledge_retrieval: async (node, state) => {
       const tool = toolByName.get('search_worker_files');
       if (!tool) throw new Error('资料检索工具不可用');
-      const query = interpolateTemplate(String(node.config?.query ?? '{{state.question}}'), state);
+      const inputs = nodeInputs(node, state);
+      const query = String(inputs.query ?? interpolateTemplate(String(node.config?.query ?? '{{state.question}}'), state));
       const result = await tool.execute({
         args: { query },
         signal: controller.signal,
@@ -2611,18 +2571,17 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       };
     },
     http_request: async (node, state) => {
+      const inputs = nodeInputs(node, state);
       let headers: Record<string, string> = {};
       try {
-        headers = JSON.parse(interpolateTemplate(String(node.config?.headers ?? '{}'), state)) as Record<
-          string,
-          string
-        >;
+        const parsed = inputs.headers ?? JSON.parse(interpolateTemplate(String(node.config?.headers ?? '{}'), state)) as unknown;
+        headers = typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, string>) : {};
       } catch {
         headers = {};
       }
       const method = String(node.config?.method ?? 'GET').toUpperCase();
-      const url = interpolateTemplate(String(node.config?.url ?? ''), state);
-      const body = interpolateTemplate(String(node.config?.body ?? ''), state);
+      const url = String(inputs.url ?? interpolateTemplate(String(node.config?.url ?? ''), state));
+      const body = String(inputs.body ?? interpolateTemplate(String(node.config?.body ?? ''), state));
       const res = await fetch(url, {
         method,
         headers,
@@ -2639,12 +2598,14 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       };
     },
     question_classifier: (node, state) => {
-      const query = interpolateTemplate(String(node.config?.query ?? '{{state.question}}'), state);
+      const inputs = nodeInputs(node, state);
+      const query = String(inputs.query ?? interpolateTemplate(String(node.config?.query ?? '{{state.question}}'), state));
       let classes: { id: string; keywords?: string[] }[] = [];
       try {
-        classes = JSON.parse(
+        const parsed = inputs.classes ?? JSON.parse(
           interpolateTemplate(String(node.config?.classes ?? '[]'), state),
-        ) as { id: string; keywords?: string[] }[];
+        ) as unknown;
+        classes = Array.isArray(parsed) ? (parsed as { id: string; keywords?: string[] }[]) : [];
       } catch {
         classes = [];
       }
@@ -2660,12 +2621,14 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       };
     },
     parameter_extractor: (node, state) => {
-      const query = interpolateTemplate(String(node.config?.query ?? '{{state.question}}'), state);
+      const inputs = nodeInputs(node, state);
+      const query = String(inputs.query ?? interpolateTemplate(String(node.config?.query ?? '{{state.question}}'), state));
       let parameters: { key: string; pattern: string }[] = [];
       try {
-        parameters = JSON.parse(
+        const parsed = inputs.parameters ?? JSON.parse(
           interpolateTemplate(String(node.config?.parameters ?? '[]'), state),
-        ) as { key: string; pattern: string }[];
+        ) as unknown;
+        parameters = Array.isArray(parsed) ? (parsed as { key: string; pattern: string }[]) : [];
       } catch {
         parameters = [];
       }
@@ -2681,7 +2644,8 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       return { phase: 'next' as const, workflowVars: vars };
     },
     code: (node, state) => {
-      const text = interpolateTemplate(String(node.config?.template ?? ''), state);
+      const inputs = nodeInputs(node, state);
+      const text = String(inputs.template ?? interpolateTemplate(String(node.config?.template ?? ''), state));
       const key = String(node.config?.outputKey ?? node.id);
       return {
         phase: 'next' as const,
@@ -2693,10 +2657,13 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       return { phase: decision.phase, workflowVars: decision.vars };
     },
     loop_end: (_node, state) => ({ phase: 'loop' as const, workflowVars: state.workflowVars }),
-    answer: (node, state) => ({
-      phase: 'next' as const,
-      finalText: interpolateTemplate(String(node.config?.answer ?? ''), state),
-    }),
+    answer: (node, state) => {
+      const inputs = nodeInputs(node, state);
+      return {
+        phase: 'next' as const,
+        finalText: String(inputs.answer ?? interpolateTemplate(String(node.config?.answer ?? ''), state)),
+      };
+    },
     end: () => ({ phase: 'end' as const }),
   };
 
@@ -2740,6 +2707,17 @@ function buildAgentGraph(deps: AgentGraphDeps) {
           ...state,
           workflowVars: { ...state.workflowVars, __workflow_steps: stepCount },
         });
+        if (WORKFLOW_NODE_REGISTRY[node.type]?.declarableOutputs || node.config?.outputs) {
+          const runtime = { state, ...state.workflowVars };
+          const outputValues = (patch.workflowVars?.[node.id] as Record<string, unknown>) ?? {};
+          applyOutputDeclarations(node, outputValues, runtime);
+          const { state: _state, ...pool } = runtime;
+          patch.workflowVars = {
+            ...state.workflowVars,
+            ...pool,
+            ...(patch.workflowVars ?? {}),
+          };
+        }
         if (job.workflowRunId && node.type !== 'end') {
           slot.lifecycleEvents.push({
             type: 'workflow_node_run',

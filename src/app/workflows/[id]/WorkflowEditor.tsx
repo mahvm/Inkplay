@@ -20,6 +20,10 @@ import {
   type NodeProps,
 } from '@xyflow/react';
 import type { WorkflowPreviewStep } from '@/server/workflow-preview';
+import type {
+  WorkflowInputBinding,
+  WorkflowOutputDecl,
+} from '@/server/workflow-variables';
 import {
   WORKFLOW_NODE_REGISTRY,
   type AgentWorkflowDsl,
@@ -338,6 +342,24 @@ export function WorkflowEditor({
         return { ...node, data: { ...node.data, configJson: JSON.stringify(config, null, 2) } };
       }),
     );
+  }
+
+  function readBindings(node: WorkflowFlowNode): WorkflowInputBinding[] {
+    const value = readNodeConfig(node).inputs;
+    return Array.isArray(value) ? (value as WorkflowInputBinding[]) : [];
+  }
+
+  function patchBindings(bindings: WorkflowInputBinding[]) {
+    patchConfig('inputs', bindings);
+  }
+
+  function readOutputs(node: WorkflowFlowNode): WorkflowOutputDecl[] {
+    const value = readNodeConfig(node).outputs;
+    return Array.isArray(value) ? (value as WorkflowOutputDecl[]) : [];
+  }
+
+  function patchOutputs(outputs: WorkflowOutputDecl[]) {
+    patchConfig('outputs', outputs);
   }
 
   function deleteNode(id?: string) {
@@ -660,6 +682,131 @@ export function WorkflowEditor({
                   );
                 })}
               </div>
+
+              {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].inputSlots?.length ? (
+                <div className="rounded border border-zinc-200 p-2 dark:border-zinc-800">
+                  <div className="mb-1 text-[10px] uppercase tracking-wide text-zinc-400">
+                    输入绑定
+                  </div>
+                  {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].inputSlots?.map((slot) => {
+                    const bindings = readBindings(selectedNode);
+                    const binding =
+                      bindings.find((item) => item.name === slot.name) ??
+                      ({ name: slot.name, mode: 'literal', value: '' } as WorkflowInputBinding);
+                    const setBinding = (patch: Partial<WorkflowInputBinding>) => {
+                      patchBindings([
+                        ...bindings.filter((item) => item.name !== slot.name),
+                        { ...binding, ...patch },
+                      ]);
+                    };
+                    return (
+                      <div key={slot.name} className="mb-2 rounded bg-zinc-50 p-2 dark:bg-zinc-950">
+                        <div className="mb-1 text-[11px]">{slot.label}</div>
+                        <div className="flex gap-1">
+                          <select
+                            value={binding.mode}
+                            onChange={(event) =>
+                              setBinding({ mode: event.target.value as WorkflowInputBinding['mode'] })
+                            }
+                            className="rounded border border-zinc-200 px-1 py-0.5 text-[10px] dark:border-zinc-700 dark:bg-zinc-900"
+                          >
+                            <option value="literal">常量</option>
+                            <option value="ref">变量</option>
+                            <option value="template">模板</option>
+                          </select>
+                          {binding.mode === 'ref' ? (
+                            <select
+                              value={binding.value}
+                              onChange={(event) => setBinding({ value: event.target.value })}
+                              className="min-w-0 flex-1 rounded border border-zinc-200 px-1 py-0.5 text-[10px] dark:border-zinc-700 dark:bg-zinc-900"
+                            >
+                              <option value="">选择变量</option>
+                              {upstreamVariables(selectedNode.id).map((variable) => (
+                                <option key={variable.ref} value={variable.ref}>
+                                  {variable.label}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              value={binding.value}
+                              onChange={(event) => setBinding({ value: event.target.value })}
+                              className="min-w-0 flex-1 rounded border border-zinc-200 px-1 py-0.5 text-[10px] dark:border-zinc-700 dark:bg-zinc-900"
+                              placeholder={binding.mode === 'template' ? '{{state.question}}' : '值'}
+                            />
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
+
+              {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].declarableOutputs ? (
+                <div className="rounded border border-zinc-200 p-2 dark:border-zinc-800">
+                  <div className="mb-1 flex items-center justify-between">
+                    <span className="text-[10px] uppercase tracking-wide text-zinc-400">
+                      输出变量
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        patchOutputs([
+                          ...readOutputs(selectedNode),
+                          { name: `output${readOutputs(selectedNode).length + 1}`, type: 'string' },
+                        ])
+                      }
+                      className="text-[10px] text-sky-600"
+                    >
+                      + 添加
+                    </button>
+                  </div>
+                  {readOutputs(selectedNode).map((output, index) => (
+                    <div key={`${output.name}-${index}`} className="mb-1 flex gap-1">
+                      <input
+                        value={output.name}
+                        onChange={(event) =>
+                          patchOutputs(
+                            readOutputs(selectedNode).map((item, i) =>
+                              i === index ? { ...item, name: event.target.value } : item,
+                            ),
+                          )
+                        }
+                        className="min-w-0 flex-1 rounded border border-zinc-200 px-1 py-0.5 text-[10px] dark:border-zinc-700 dark:bg-zinc-900"
+                      />
+                      <select
+                        value={output.type}
+                        onChange={(event) =>
+                          patchOutputs(
+                            readOutputs(selectedNode).map((item, i) =>
+                              i === index
+                                ? { ...item, type: event.target.value as WorkflowOutputDecl['type'] }
+                                : item,
+                            ),
+                          )
+                        }
+                        className="rounded border border-zinc-200 px-1 py-0.5 text-[10px] dark:border-zinc-700 dark:bg-zinc-900"
+                      >
+                        {['string', 'number', 'boolean', 'object', 'array', 'any'].map((type) => (
+                          <option key={type} value={type}>
+                            {type}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          patchOutputs(readOutputs(selectedNode).filter((_, i) => i !== index))
+                        }
+                        className="text-[10px] text-red-500"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
               <div className="rounded border border-zinc-200 p-2 dark:border-zinc-800">
                 <div className="mb-1 text-[10px] uppercase tracking-wide text-zinc-400">
                   可引用变量（点击复制）
