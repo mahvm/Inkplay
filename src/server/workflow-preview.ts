@@ -1,4 +1,5 @@
 import { streamChat, type ChatTurn } from './ai/client.ts';
+import type { AiUsage } from './ai/types.ts';
 import { agentSettings, getAgent, listAgents } from './discussions.ts';
 import {
   WORKFLOW_NODE_REGISTRY,
@@ -25,12 +26,19 @@ export interface WorkflowPreviewStep {
   input: Record<string, unknown>;
   output: Record<string, unknown>;
   durationMs: number;
+  tokens?: number;
+  reasoning?: string;
+  status: 'success' | 'error';
 }
 
 export interface WorkflowPreviewResult {
   answer: string;
+  reasoning: string;
   variables: Record<string, unknown>;
   steps: WorkflowPreviewStep[];
+  usage: AiUsage;
+  durationMs: number;
+  startedAt: string;
 }
 
 const readPath = readWorkflowPath;
@@ -65,6 +73,13 @@ export async function runWorkflowPreview(input: {
     ),
   };
   const steps: WorkflowPreviewStep[] = [];
+  const runStartedAt = new Date().toISOString();
+  const runStartedMs = Date.now();
+  const usage: AiUsage = {};
+  let reasoning = '';
+  let stepTokens = 0;
+  let stepReasoning = '';
+  let stepStatus: WorkflowPreviewStep['status'] = 'success';
   let answer = '';
   let currentId: string | null = dsl.graph.startNodeId;
 
@@ -74,6 +89,9 @@ export async function runWorkflowPreview(input: {
     if (node.type === 'end') break;
 
     const startedAt = Date.now();
+    stepTokens = 0;
+    stepReasoning = '';
+    stepStatus = 'success';
     const inputs = resolveInputBindings(node, variables);
     let branch = 'next';
     let output: Record<string, unknown> = {};
@@ -99,7 +117,14 @@ export async function runWorkflowPreview(input: {
           toolChoice: 'none',
           recordCalls: false,
         });
-        output = { text: result.text };
+        const promptTokens = result.usage.promptTokens ?? 0;
+        const completionTokens = result.usage.completionTokens ?? 0;
+        usage.promptTokens = (usage.promptTokens ?? 0) + promptTokens;
+        usage.completionTokens = (usage.completionTokens ?? 0) + completionTokens;
+        stepTokens = promptTokens + completionTokens;
+        stepReasoning = result.reasoning ?? '';
+        reasoning += stepReasoning;
+        output = { text: result.text, reasoning: stepReasoning };
         variables[node.id] = output;
         break;
       }
@@ -237,6 +262,7 @@ export async function runWorkflowPreview(input: {
       }
     }
     if (lastError) {
+      stepStatus = 'error';
       const errorText = lastError instanceof Error ? lastError.message : String(lastError);
       if (strategy === 'fail-branch') {
         branch = 'fail';
@@ -263,6 +289,9 @@ export async function runWorkflowPreview(input: {
       input: { ...(variables.state as Record<string, unknown>) },
       output,
       durationMs: Date.now() - startedAt,
+      tokens: stepTokens,
+      reasoning: stepReasoning,
+      status: stepStatus,
     });
 
     const edges = outgoing.get(node.id) ?? [];
@@ -276,5 +305,13 @@ export async function runWorkflowPreview(input: {
     answer = String((lastLlm?.output as { text?: string } | undefined)?.text ?? '');
   }
 
-  return { answer, variables, steps };
+  return {
+    answer,
+    reasoning,
+    variables,
+    steps,
+    usage,
+    durationMs: Date.now() - runStartedMs,
+    startedAt: runStartedAt,
+  };
 }

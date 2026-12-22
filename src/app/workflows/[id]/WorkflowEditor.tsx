@@ -20,6 +20,8 @@ import {
   type Node,
   type NodeProps,
 } from '@xyflow/react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import type { WorkflowPreviewStep } from '@/server/workflow-preview';
 import type {
   WorkflowInputBinding,
@@ -216,9 +218,15 @@ export function WorkflowEditor({
   const [testing, setTesting] = useState(false);
   const [preview, setPreview] = useState<{
     answer: string;
+    reasoning: string;
     steps: WorkflowPreviewStep[];
     variables: Record<string, unknown>;
+    usage: { promptTokens?: number; completionTokens?: number };
+    durationMs: number;
+    startedAt: string;
   } | null>(null);
+  const [previewTab, setPreviewTab] = useState<'input' | 'result' | 'details' | 'trace'>('input');
+  const [runLabel, setRunLabel] = useState('');
   const [previewError, setPreviewError] = useState('');
   const [environmentVariables, setEnvironmentVariables] = useState<WorkflowEnvVariable[]>(
     definition.dsl.environment_variables ?? [],
@@ -490,6 +498,7 @@ export function WorkflowEditor({
     setTesting(true);
     setPreviewError('');
     setPreview(null);
+    setRunLabel(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
     try {
       const dsl = flowToDsl(nodes, edges, startNodeId, environmentVariables);
       const res = await fetch(`/api/workflows/${definition.id}/run`, {
@@ -499,8 +508,12 @@ export function WorkflowEditor({
       });
       const data = (await res.json().catch(() => ({}))) as {
         answer?: string;
+        reasoning?: string;
         steps?: WorkflowPreviewStep[];
         variables?: Record<string, unknown>;
+        usage?: { promptTokens?: number; completionTokens?: number };
+        durationMs?: number;
+        startedAt?: string;
         error?: string;
       };
       if (!res.ok) {
@@ -509,12 +522,21 @@ export function WorkflowEditor({
       }
       setPreview({
         answer: data.answer ?? '',
+        reasoning: data.reasoning ?? '',
         steps: data.steps ?? [],
         variables: data.variables ?? {},
+        usage: data.usage ?? {},
+        durationMs: data.durationMs ?? 0,
+        startedAt: data.startedAt ?? new Date().toISOString(),
       });
+      setPreviewTab('result');
     } finally {
       setTesting(false);
     }
+  }
+
+  function copyText(text: string) {
+    void navigator.clipboard.writeText(text);
   }
 
   async function bind() {
@@ -965,104 +987,234 @@ export function WorkflowEditor({
 
       <aside className="pointer-events-none fixed right-0 top-0 z-30 h-screen w-[400px]">
         {testPanelOpen ? (
-          <section className="pointer-events-auto h-full overflow-y-auto border-l border-zinc-200 bg-white p-4 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900">
-            <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">
-                测试运行
+          <aside className="pointer-events-auto fixed right-0 top-0 z-30 flex h-screen w-[460px] flex-col border-l border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900">
+            <div className="flex items-center justify-between border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
+              <h2 className="text-sm font-medium">
+                Test Run ({runLabel || new Date().toLocaleTimeString('zh-CN', { hour12: false })})
               </h2>
               <button
                 type="button"
                 onClick={() => setTestPanelOpen(false)}
-                className="rounded px-2 py-1 text-xs text-zinc-400 hover:text-zinc-700"
+                className="text-xs text-zinc-400 hover:text-zinc-700"
               >
                 ×
               </button>
             </div>
-            <div className="space-y-2">
-            <label className="block text-xs">
-              测试智能体
-              <select
-                value={testAgentId}
-                onChange={(event) => setTestAgentId(event.target.value)}
-                className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-              >
-                <option value="">选择智能体</option>
-                {agents.map((agent) => (
-                  <option key={agent.id} value={agent.id}>
-                    {agent.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="block text-xs">
-              用户问题
-              <textarea
-                value={testInputs.question}
-                onChange={(event) =>
-                  setTestInputs((current) => ({ ...current, question: event.target.value }))
-                }
-                className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                rows={3}
-                placeholder="输入本次测试的问题"
-              />
-            </label>
-            <label className="block text-xs">
-              历史记录（可选）
-              <textarea
-                value={testInputs.history}
-                onChange={(event) =>
-                  setTestInputs((current) => ({ ...current, history: event.target.value }))
-                }
-                className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                rows={2}
-                placeholder="粘贴需要传入的历史上下文"
-              />
-            </label>
-            <button
-              type="button"
-              onClick={() => void runTest()}
-              disabled={testing || !testAgentId}
-              className="w-full rounded bg-zinc-900 px-2 py-1.5 text-xs text-white disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
-            >
-              {testing ? '运行中…' : '运行测试'}
-            </button>
-            {previewError ? <div className="text-xs text-red-500">{previewError}</div> : null}
-            {preview ? (
-              <div className="space-y-2">
-                <div className="rounded bg-zinc-50 p-2 text-xs dark:bg-zinc-950">
-                  <div className="mb-1 text-[10px] uppercase tracking-wide text-zinc-400">
-                    最终输出
-                  </div>
-                  <div className="whitespace-pre-wrap">{preview.answer || '(空)'}</div>
+            <div className="flex gap-4 border-b border-zinc-200 px-4 text-xs dark:border-zinc-800">
+              {([
+                ['input', '输入'],
+                ['result', '结果'],
+                ['details', '详情'],
+                ['trace', '追踪'],
+              ] as const).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setPreviewTab(key)}
+                  className={`border-b-2 py-2 ${
+                    previewTab === key
+                      ? 'border-blue-600 text-blue-600'
+                      : 'border-transparent text-zinc-400'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-y-auto p-4">
+              {previewError ? (
+                <div className="mb-3 rounded-lg bg-red-50 p-2 text-xs text-red-600 dark:bg-red-950/30">
+                  {previewError}
                 </div>
-                <div className="max-h-64 space-y-1 overflow-y-auto">
-                  {preview.steps.map((step, index) => (
-                    <details
-                      key={`${step.nodeId}-${index}`}
-                      className="rounded border border-zinc-200 p-2 text-[11px] dark:border-zinc-800"
+              ) : null}
+
+              {previewTab === 'input' ? (
+                <div className="space-y-3">
+                  <label className="block text-xs">
+                    测试智能体
+                    <select
+                      value={testAgentId}
+                      onChange={(event) => setTestAgentId(event.target.value)}
+                      className="mt-1 w-full rounded-lg border border-zinc-200 px-2 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
                     >
-                      <summary className="cursor-pointer">
-                        {step.nodeType} · {step.nodeId} · {step.branch} · {step.durationMs}ms
+                      <option value="">选择智能体</option>
+                      {agents.map((agent) => (
+                        <option key={agent.id} value={agent.id}>
+                          {agent.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block text-xs">
+                    query
+                    <textarea
+                      value={testInputs.question}
+                      onChange={(event) =>
+                        setTestInputs((current) => ({ ...current, question: event.target.value }))
+                      }
+                      className="mt-1 w-full rounded-lg border border-blue-500 px-3 py-2 text-sm outline-none ring-2 ring-blue-100 dark:bg-zinc-950"
+                      rows={4}
+                      placeholder="输入本次测试的问题"
+                    />
+                  </label>
+                  <label className="block text-xs text-zinc-500">
+                    历史记录（可选）
+                    <textarea
+                      value={testInputs.history}
+                      onChange={(event) =>
+                        setTestInputs((current) => ({ ...current, history: event.target.value }))
+                      }
+                      className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                      rows={3}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void runTest()}
+                    disabled={testing || !testAgentId}
+                    className="w-full rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white disabled:opacity-50"
+                  >
+                    {testing ? '运行中…' : '开始运行'}
+                  </button>
+                </div>
+              ) : null}
+
+              {previewTab === 'result' ? (
+                preview ? (
+                  <div>
+                    {preview.reasoning ? (
+                      <details className="mb-3 rounded-lg border border-zinc-200 dark:border-zinc-800">
+                        <summary className="cursor-pointer px-3 py-2 text-xs text-zinc-500">
+                          已深度思考 ({(preview.durationMs / 1000).toFixed(1)}s)
+                        </summary>
+                        <pre className="max-h-60 overflow-auto whitespace-pre-wrap border-t border-zinc-200 p-3 text-xs text-zinc-500 dark:border-zinc-800">
+                          {preview.reasoning}
+                        </pre>
+                      </details>
+                    ) : null}
+                    <div className="rounded-lg border border-zinc-200 p-3 text-sm leading-7 dark:border-zinc-800 [&_h1]:mb-2 [&_h1]:mt-4 [&_h1]:text-lg [&_h1]:font-semibold [&_h2]:mb-2 [&_h2]:mt-4 [&_h2]:text-base [&_h2]:font-semibold [&_li]:ml-5 [&_li]:list-decimal [&_ol]:my-2 [&_p]:my-2 [&_ul]:my-2">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>{preview.answer || '(空)'}</ReactMarkdown>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-xs text-zinc-400">还没有运行结果，请先到“输入”页运行。</p>
+                )
+              ) : null}
+
+              {previewTab === 'details' ? (
+                preview ? (
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-3 gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-center text-xs dark:border-emerald-900 dark:bg-emerald-950/30">
+                      <div>
+                        <div className="text-zinc-400">状态</div>
+                        <div className="text-emerald-600">成功</div>
+                      </div>
+                      <div>
+                        <div className="text-zinc-400">运行时间</div>
+                        <div>{(preview.durationMs / 1000).toFixed(3)}s</div>
+                      </div>
+                      <div>
+                        <div className="text-zinc-400">总 TOKEN 数</div>
+                        <div>
+                          {(preview.usage.promptTokens ?? 0) + (preview.usage.completionTokens ?? 0)} tokens
+                        </div>
+                      </div>
+                    </div>
+                    <details className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+                      <summary className="mb-2 flex cursor-pointer items-center justify-between text-xs">
+                        <span>输入</span>
+                        <button
+                          type="button"
+                          onClick={() => copyText(JSON.stringify(preview.variables.state, null, 2))}
+                          className="text-zinc-400"
+                        >
+                          复制
+                        </button>
                       </summary>
-                      <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-400">
-                        输入 {JSON.stringify(step.input)}
-                      </pre>
-                      <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-400">
-                        输出 {JSON.stringify(step.output)}
+                      <pre className="max-h-60 overflow-auto whitespace-pre-wrap text-[11px] text-zinc-500">
+                        {JSON.stringify(preview.variables.state, null, 2)}
                       </pre>
                     </details>
-                  ))}
-                </div>
-                <details className="rounded border border-zinc-200 p-2 text-[11px] dark:border-zinc-800">
-                  <summary className="cursor-pointer">变量快照</summary>
-                  <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-400">
-                    {JSON.stringify(preview.variables, null, 2)}
-                  </pre>
-                </details>
-              </div>
-            ) : null}
-          </div>
-          </section>
+                    <details className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+                      <summary className="mb-2 flex cursor-pointer items-center justify-between text-xs">
+                        <span>输出</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            copyText(
+                              JSON.stringify(
+                                {
+                                  answer: preview.answer,
+                                  reasoning: preview.reasoning,
+                                  usage: preview.usage,
+                                  variables: preview.variables,
+                                },
+                                null,
+                                2,
+                              ),
+                            )
+                          }
+                          className="text-zinc-400"
+                        >
+                          复制
+                        </button>
+                      </summary>
+                      <pre className="max-h-60 overflow-auto whitespace-pre-wrap text-[11px] text-zinc-500">
+                        {JSON.stringify(
+                          {
+                            answer: preview.answer,
+                            reasoning: preview.reasoning,
+                            usage: preview.usage,
+                            variables: preview.variables,
+                          },
+                          null,
+                          2,
+                        )}
+                      </pre>
+                    </details>
+                  </div>
+                ) : (
+                  <p className="text-xs text-zinc-400">还没有运行结果。</p>
+                )
+              ) : null}
+
+              {previewTab === 'trace' ? (
+                preview ? (
+                  <div className="space-y-2">
+                    {preview.steps.map((step, index) => (
+                      <details
+                        key={`${step.nodeId}-${index}`}
+                        className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800"
+                      >
+                        <summary className="flex cursor-pointer items-center gap-2 text-xs">
+                          <span className="flex h-6 w-6 items-center justify-center rounded bg-blue-50 text-blue-600 dark:bg-blue-950/30">
+                            {step.nodeType === 'llm' ? 'L' : step.nodeType === 'tool' ? 'T' : 'N'}
+                          </span>
+                          <span className="font-medium">{WORKFLOW_NODE_REGISTRY[step.nodeType]?.label ?? step.nodeType}</span>
+                          <span className="ml-auto text-zinc-400">
+                            {step.tokens ? `${step.tokens} tokens · ` : ''}
+                            {(step.durationMs / 1000).toFixed(3)}s
+                          </span>
+                          <span className={step.status === 'success' ? 'text-emerald-500' : 'text-red-500'}>
+                            {step.status === 'success' ? '✓' : '×'}
+                          </span>
+                        </summary>
+                        <div className="mt-2 border-t border-zinc-200 pt-2 text-[11px] dark:border-zinc-800">
+                          <div className="text-zinc-400">分支 {step.branch}</div>
+                          <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap text-zinc-500">
+                            {JSON.stringify(step.output, null, 2)}
+                          </pre>
+                        </div>
+                      </details>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-zinc-400">还没有运行轨迹。</p>
+                )
+              ) : null}
+            </div>
+          </aside>
         ) : null}
 
         <section
