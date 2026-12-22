@@ -74,6 +74,7 @@ export async function runWorkflowPreview(input: {
 
   const variables: Record<string, unknown> = {
     state: stateValues,
+    [startNode?.id ?? 'start']: { ...stateValues },
     env: Object.fromEntries(
       (dsl.environment_variables ?? []).map((variable) => [
         variable.name,

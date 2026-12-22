@@ -2454,7 +2454,28 @@ function buildAgentGraph(deps: AgentGraphDeps) {
   };
 
   const handlers: Record<string, WorkflowNodeHandler> = {
-    start: () => ({ phase: 'next' as const }),
+    start: (node, state) => {
+      const question = String(
+        ([...state.turns].reverse().find((turn) => turn.role === 'user') as { content?: unknown })
+          ?.content ?? '',
+      );
+      const fields = Array.isArray(node.config?.inputs)
+        ? (node.config?.inputs as { name?: string; defaultValue?: string }[])
+        : [{ name: 'question' }, { name: 'history' }];
+      const values: Record<string, unknown> = { question, history: '' };
+      for (const field of fields) {
+        if (!field.name || field.name === 'question' || field.name === 'history') continue;
+        values[field.name] = state.workflowVars?.[field.name] ?? field.defaultValue ?? '';
+      }
+      return {
+        phase: 'next' as const,
+        workflowVars: {
+          ...state.workflowVars,
+          state: values,
+          [node.id]: { ...values },
+        },
+      };
+    },
     llm: async (node, state) => {
       const inputs = nodeInputs(node, state);
       const prompt = String(inputs.prompt ?? interpolateTemplate(String(node.config?.prompt ?? ''), state));

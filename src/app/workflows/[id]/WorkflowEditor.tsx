@@ -453,8 +453,8 @@ export function WorkflowEditor({
         if (node.data.nodeType === 'start') {
           for (const field of readStartFields(node)) {
             options.push({
-              ref: `state.${field.name}`,
-              label: field.label || field.name,
+              ref: `${node.id}.${field.name}`,
+              label: field.name,
               type: field.type,
             });
           }
@@ -462,7 +462,7 @@ export function WorkflowEditor({
           for (const output of WORKFLOW_NODE_REGISTRY[node.data.nodeType].outputs) {
             options.push({
               ref: `${node.id}.${output.key}`,
-              label: output.label,
+              label: output.key,
               type: output.type,
             });
           }
@@ -482,6 +482,14 @@ export function WorkflowEditor({
       ],
     });
     return groups;
+  }
+
+  function findVariableOption(nodeId: string, ref: string) {
+    for (const group of availableVariableGroups(nodeId)) {
+      const option = group.options.find((candidate) => candidate.ref === ref);
+      if (option) return { group: group.title, option };
+    }
+    return null;
   }
 
   function patchConfig(key: string, value: unknown) {
@@ -1850,12 +1858,33 @@ export function WorkflowEditor({
                                     className="flex min-w-0 flex-1 items-center gap-2 rounded border border-zinc-200 px-2 py-1 text-left text-xs dark:border-zinc-700 dark:bg-zinc-950"
                                   >
                                     <span className="text-zinc-400">⊕</span>
-                                    <span className="truncate font-mono">
-                                      {output.ref || '选择变量'}
-                                    </span>
-                                    <span className="ml-auto text-[10px] text-zinc-400">
-                                      {output.type}
-                                    </span>
+                                    {(() => {
+                                      const selected = output.ref
+                                        ? findVariableOption(selectedNode.id, output.ref)
+                                        : null;
+                                      return selected ? (
+                                        <>
+                                          <span className="truncate">
+                                            {selected.group}{' '}
+                                            <span className="font-mono text-blue-600">
+                                              [{selected.option.label}]
+                                            </span>
+                                          </span>
+                                          <span className="ml-auto text-[10px] text-zinc-400">
+                                            {selected.option.type}
+                                          </span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <span className="truncate font-mono">
+                                            {output.ref || '选择变量'}
+                                          </span>
+                                          <span className="ml-auto text-[10px] text-zinc-400">
+                                            {output.type}
+                                          </span>
+                                        </>
+                                      );
+                                    })()}
                                   </button>
                                   <button
                                     type="button"
@@ -1915,7 +1944,10 @@ export function WorkflowEditor({
                                             className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800"
                                           >
                                             <span className="text-blue-600">x</span>
-                                            <span className="font-mono">{option.label}</span>
+                                            <span className="truncate">{group.title}</span>
+                                            <span className="font-mono text-blue-600">
+                                              [{option.label}]
+                                            </span>
                                             <span className="ml-auto text-[10px] text-zinc-400">
                                               {option.type}
                                             </span>
