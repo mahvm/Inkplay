@@ -309,9 +309,7 @@ export const WORKFLOW_NODE_REGISTRY: Record<
     description: '工作流终点。',
     handles: [],
     outputs: [],
-    fields: [
-      { key: 'outputs', label: '输出映射（JSON）', type: 'json', placeholder: '{}' },
-    ],
+    fields: [],
     declarableOutputs: true,
   },
   answer: {

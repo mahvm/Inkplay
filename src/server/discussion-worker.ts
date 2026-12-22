@@ -2538,7 +2538,11 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       const key = String(node.config?.outputKey ?? node.id);
       return {
         phase: 'next' as const,
-        workflowVars: { ...state.workflowVars, [key]: { text } },
+        workflowVars: {
+          ...state.workflowVars,
+          [key]: { text },
+          [node.id]: { text },
+        },
       };
     },
     assigner: (node, state) => {
@@ -2653,7 +2657,11 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       const key = String(node.config?.outputKey ?? node.id);
       return {
         phase: 'next' as const,
-        workflowVars: { ...state.workflowVars, [key]: { result: text } },
+        workflowVars: {
+          ...state.workflowVars,
+          [key]: { result: text },
+          [node.id]: { result: text },
+        },
       };
     },
     loop_start: (node, state) => {
@@ -2938,7 +2946,18 @@ async function run(job: DiscussionWorkerJob, slot: SlotState): Promise<void> {
       recursionLimit: maxRounds * 4 + maxToolCalls * 4 + finalizationAttempts * 2 + 20,
     })) as AgentState;
     if (slot.status === 'running') {
-      slot.resultText = String(finalState.finalText ?? '').trim();
+      const endNode = job.workflow.graph.nodes.find(
+        (node: AgentWorkflowNode) => node.type === 'end',
+      );
+      let resultText = String(finalState.finalText ?? '').trim();
+      if (endNode) {
+        const outputs = applyOutputDeclarations(endNode, {}, finalState.workflowVars);
+        const first = Object.values(outputs)[0];
+        if (first !== undefined) {
+          resultText = typeof first === 'string' ? first : JSON.stringify(first);
+        }
+      }
+      slot.resultText = resultText;
       slot.status = 'done';
       maybeRelease(slot);
     }

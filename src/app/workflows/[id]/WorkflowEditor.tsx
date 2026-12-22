@@ -217,6 +217,8 @@ export function WorkflowEditor({
   const [nodePanelOpen, setNodePanelOpen] = useState(false);
   const [nodePanelTab, setNodePanelTab] = useState<'settings' | 'lastRun'>('settings');
   const [nodeMoreOpen, setNodeMoreOpen] = useState(false);
+  const [outputPickerIndex, setOutputPickerIndex] = useState<number | null>(null);
+  const [variableSearch, setVariableSearch] = useState('');
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState('');
   const [boundAgentId, setBoundAgentId] = useState(
@@ -423,6 +425,48 @@ export function WorkflowEditor({
       }
     }
     return variables;
+  }
+
+  function availableVariableGroups(nodeId: string): {
+    title: string;
+    options: { ref: string; label: string; type: WorkflowVarType }[];
+  }[] {
+    const groups = nodes
+      .filter((node) => node.id !== nodeId)
+      .map((node) => {
+        const options: { ref: string; label: string; type: WorkflowVarType }[] = [];
+        if (node.data.nodeType === 'start') {
+          for (const field of readStartFields(node)) {
+            options.push({
+              ref: `state.${field.name}`,
+              label: field.label || field.name,
+              type: field.type,
+            });
+          }
+        } else {
+          for (const output of WORKFLOW_NODE_REGISTRY[node.data.nodeType].outputs) {
+            options.push({
+              ref: `${node.id}.${output.key}`,
+              label: output.label,
+              type: output.type,
+            });
+          }
+        }
+        return { title: node.data.label, options };
+      })
+      .filter((group) => group.options.length > 0);
+
+    groups.push({
+      title: 'SYSTEM',
+      options: [
+        { ref: 'sys.user_id', label: 'sys.user_id', type: 'string' },
+        { ref: 'sys.app_id', label: 'sys.app_id', type: 'string' },
+        { ref: 'sys.workflow_id', label: 'sys.workflow_id', type: 'string' },
+        { ref: 'sys.workflow_run_id', label: 'sys.workflow_run_id', type: 'string' },
+        { ref: 'sys.timestamp', label: 'sys.timestamp', type: 'number' },
+      ],
+    });
+    return groups;
   }
 
   function patchConfig(key: string, value: unknown) {
@@ -1713,67 +1757,203 @@ export function WorkflowEditor({
                     ) : null}
 
                     {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].declarableOutputs ? (
-                      <section>
-                        <div className="mb-2 flex items-center justify-between">
-                          <span className="text-xs font-medium">输出变量</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              patchOutputs([
-                                ...readOutputs(selectedNode),
-                                { name: `output${readOutputs(selectedNode).length + 1}`, type: 'string' },
-                              ])
-                            }
-                            className="text-zinc-400 hover:text-blue-600"
-                          >
-                            +
-                          </button>
-                        </div>
-                        <div className="space-y-1">
-                          {readOutputs(selectedNode).map((output, index) => (
-                            <div key={`${output.name}-${index}`} className="flex gap-1">
-                              <input
-                                value={output.name}
-                                onChange={(event) =>
-                                  patchOutputs(
-                                    readOutputs(selectedNode).map((item, i) =>
-                                      i === index ? { ...item, name: event.target.value } : item,
-                                    ),
-                                  )
-                                }
-                                className="min-w-0 flex-1 rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                              />
-                              <select
-                                value={output.type}
-                                onChange={(event) =>
-                                  patchOutputs(
-                                    readOutputs(selectedNode).map((item, i) =>
-                                      i === index
-                                        ? { ...item, type: event.target.value as WorkflowOutputDecl['type'] }
-                                        : item,
-                                    ),
-                                  )
-                                }
-                                className="rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                              >
-                                {['string', 'number', 'boolean', 'object', 'array', 'any'].map((type) => (
-                                  <option key={type} value={type}>
-                                    {type}
-                                  </option>
-                                ))}
-                              </select>
+                      <section className="relative">
+                        {selectedNode.data.nodeType === 'end' ? (
+                          <>
+                            <div className="mb-2 flex items-center justify-between">
+                              <span className="text-xs font-medium">输出变量 <span className="text-red-500">*</span></span>
                               <button
                                 type="button"
                                 onClick={() =>
-                                  patchOutputs(readOutputs(selectedNode).filter((_, i) => i !== index))
+                                  patchOutputs([
+                                    ...readOutputs(selectedNode),
+                                    {
+                                      name: `output${readOutputs(selectedNode).length + 1}`,
+                                      type: 'string',
+                                      ref: '',
+                                    },
+                                  ])
                                 }
-                                className="text-zinc-400 hover:text-red-600"
+                                className="rounded border border-zinc-200 px-2 py-0.5 text-[11px] text-zinc-500 hover:border-blue-400 hover:text-blue-600 dark:border-zinc-700"
                               >
-                                ×
+                                + 添加变量
                               </button>
                             </div>
-                          ))}
-                        </div>
+                            <div className="space-y-2">
+                              {readOutputs(selectedNode).map((output, index) => (
+                                <div key={`${output.name}-${index}`} className="flex gap-2">
+                                  <input
+                                    value={output.name}
+                                    onChange={(event) =>
+                                      patchOutputs(
+                                        readOutputs(selectedNode).map((item, i) =>
+                                          i === index ? { ...item, name: event.target.value } : item,
+                                        ),
+                                      )
+                                    }
+                                    className="w-24 rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOutputPickerIndex(index);
+                                      setVariableSearch('');
+                                    }}
+                                    className="flex min-w-0 flex-1 items-center gap-2 rounded border border-zinc-200 px-2 py-1 text-left text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                                  >
+                                    <span className="text-zinc-400">⊕</span>
+                                    <span className="truncate font-mono">
+                                      {output.ref || '选择变量'}
+                                    </span>
+                                    <span className="ml-auto text-[10px] text-zinc-400">
+                                      {output.type}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="删除变量"
+                                    onClick={() =>
+                                      patchOutputs(
+                                        readOutputs(selectedNode).filter((_, i) => i !== index),
+                                      )
+                                    }
+                                    className="rounded border border-red-200 px-1.5 py-0.5 text-[10px] text-red-600 hover:bg-red-50 dark:border-red-900 dark:hover:bg-red-950/30"
+                                  >
+                                    删除
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                            {outputPickerIndex !== null ? (
+                              <div className="absolute right-0 top-16 z-50 w-80 rounded-xl border border-zinc-200 bg-white p-2 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
+                                <input
+                                  autoFocus
+                                  value={variableSearch}
+                                  onChange={(event) => setVariableSearch(event.target.value)}
+                                  placeholder="搜索变量"
+                                  className="mb-2 w-full rounded-lg border border-blue-500 px-3 py-2 text-xs outline-none ring-2 ring-blue-100 dark:bg-zinc-950"
+                                />
+                                <div className="max-h-80 overflow-y-auto">
+                                  {availableVariableGroups(selectedNode.id).map((group) => {
+                                    const options = group.options.filter((option) =>
+                                      `${option.label} ${option.ref} ${option.type}`
+                                        .toLowerCase()
+                                        .includes(variableSearch.toLowerCase()),
+                                    );
+                                    if (options.length === 0) return null;
+                                    return (
+                                      <div key={group.title} className="mb-2">
+                                        <div className="px-2 py-1 text-[10px] uppercase tracking-wide text-zinc-400">
+                                          {group.title}
+                                        </div>
+                                        {options.map((option) => (
+                                          <button
+                                            key={option.ref}
+                                            type="button"
+                                            onClick={() => {
+                                              patchOutputs(
+                                                readOutputs(selectedNode).map((item, i) =>
+                                                  i === outputPickerIndex
+                                                    ? {
+                                                        ...item,
+                                                        ref: option.ref,
+                                                        type: option.type,
+                                                      }
+                                                    : item,
+                                                ),
+                                              );
+                                              setOutputPickerIndex(null);
+                                            }}
+                                            className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                                          >
+                                            <span className="text-blue-600">x</span>
+                                            <span className="font-mono">{option.label}</span>
+                                            <span className="ml-auto text-[10px] text-zinc-400">
+                                              {option.type}
+                                            </span>
+                                          </button>
+                                        ))}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            ) : null}
+                          </>
+                        ) : (
+                          <>
+                            <div className="mb-2 flex items-center justify-between">
+                              <span className="text-xs font-medium">输出变量</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  patchOutputs([
+                                    ...readOutputs(selectedNode),
+                                    {
+                                      name: `output${readOutputs(selectedNode).length + 1}`,
+                                      type: 'string',
+                                    },
+                                  ])
+                                }
+                                className="text-zinc-400 hover:text-blue-600"
+                              >
+                                +
+                              </button>
+                            </div>
+                            <div className="space-y-1">
+                              {readOutputs(selectedNode).map((output, index) => (
+                                <div key={`${output.name}-${index}`} className="flex gap-1">
+                                  <input
+                                    value={output.name}
+                                    onChange={(event) =>
+                                      patchOutputs(
+                                        readOutputs(selectedNode).map((item, i) =>
+                                          i === index ? { ...item, name: event.target.value } : item,
+                                        ),
+                                      )
+                                    }
+                                    className="min-w-0 flex-1 rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                                  />
+                                  <select
+                                    value={output.type}
+                                    onChange={(event) =>
+                                      patchOutputs(
+                                        readOutputs(selectedNode).map((item, i) =>
+                                          i === index
+                                            ? {
+                                                ...item,
+                                                type: event.target.value as WorkflowOutputDecl['type'],
+                                              }
+                                            : item,
+                                        ),
+                                      )
+                                    }
+                                    className="rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                                  >
+                                    {['string', 'number', 'boolean', 'object', 'array', 'any'].map(
+                                      (type) => (
+                                        <option key={type} value={type}>
+                                          {type}
+                                        </option>
+                                      ),
+                                    )}
+                                  </select>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      patchOutputs(
+                                        readOutputs(selectedNode).filter((_, i) => i !== index),
+                                      )
+                                    }
+                                    className="text-zinc-400 hover:text-red-600"
+                                  >
+                                    ×
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          </>
+                        )}
                       </section>
                     ) : null}
 

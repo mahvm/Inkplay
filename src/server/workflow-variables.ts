@@ -11,6 +11,7 @@ export interface WorkflowInputBinding {
 export interface WorkflowOutputDecl {
   name: string;
   type: WorkflowVarType;
+  ref?: string;
 }
 
 export function readWorkflowPath(root: unknown, path: string): unknown {
@@ -82,6 +83,18 @@ export function resolveInputBindings(
   return resolved;
 }
 
+export function resolveWorkflowReference(
+  ref: string,
+  variables: Record<string, unknown>,
+): unknown {
+  const path = String(ref ?? '').replace(/^vars\./, '').trim();
+  if (!path) return undefined;
+  if (path.startsWith('state.')) return readWorkflowPath(variables.state, path.slice(6));
+  if (path.startsWith('env.')) return readWorkflowPath(variables.env, path.slice(4));
+  if (path.startsWith('sys.')) return undefined;
+  return readWorkflowPath(variables, path);
+}
+
 export function applyOutputDeclarations(
   node: AgentWorkflowNode,
   outputValues: Record<string, unknown>,
@@ -95,11 +108,13 @@ export function applyOutputDeclarations(
   for (const declaration of declarations) {
     if (!declaration?.name) continue;
     const value =
-      values[declaration.name] !== undefined
-        ? values[declaration.name]
-        : keys.length === 1
-          ? values[keys[0]]
-          : undefined;
+      declaration.ref
+        ? resolveWorkflowReference(declaration.ref, variables)
+        : values[declaration.name] !== undefined
+          ? values[declaration.name]
+          : keys.length === 1
+            ? values[keys[0]]
+            : undefined;
     result[declaration.name] = value;
   }
   variables[node.id] = result;

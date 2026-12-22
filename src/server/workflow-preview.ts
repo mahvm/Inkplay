@@ -95,7 +95,26 @@ export async function runWorkflowPreview(input: {
   for (let iteration = 0; iteration < 200 && currentId; iteration += 1) {
     const node = nodes.get(currentId);
     if (!node) throw new Error(`节点不存在：${currentId}`);
-    if (node.type === 'end') break;
+    if (node.type === 'end') {
+      const startedAt = Date.now();
+      const output = applyOutputDeclarations(node, {}, variables);
+      if (!answer) {
+        const first = Object.values(output)[0];
+        if (first !== undefined) {
+          answer = typeof first === 'string' ? first : JSON.stringify(first);
+        }
+      }
+      steps.push({
+        nodeId: node.id,
+        nodeType: node.type,
+        branch: 'next',
+        input: {},
+        output,
+        durationMs: Date.now() - startedAt,
+        status: 'success',
+      });
+      break;
+    }
 
     const startedAt = Date.now();
     stepTokens = 0;
@@ -151,6 +170,7 @@ export async function runWorkflowPreview(input: {
         const key = String(node.config?.outputKey ?? node.id);
         output = { text };
         variables[key] = output;
+        variables[node.id] = output;
         break;
       }
       case 'assigner': {
@@ -174,6 +194,7 @@ export async function runWorkflowPreview(input: {
         const key = String(node.config?.outputKey ?? node.id);
         output = { result: text };
         variables[key] = output;
+        variables[node.id] = output;
         break;
       }
       case 'question_classifier': {
