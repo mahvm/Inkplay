@@ -249,6 +249,17 @@ export function WorkflowEditor({
     void loadRuns();
   }, [loadRuns]);
 
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.altKey && event.key.toLowerCase() === 'r') {
+        event.preventDefault();
+        setTestPanelOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   const onConnect = useCallback(
     (connection: Connection) => {
       setEdges((current) =>
@@ -496,17 +507,22 @@ export function WorkflowEditor({
           >
             保存并应用
           </button>
-          <button
-            type="button"
-            onClick={() => setTestPanelOpen(true)}
-            className="ml-auto rounded-lg bg-sky-600 px-2 py-1 text-xs text-white"
-          >
-            测试运行
-          </button>
           {message ? <span className="text-xs text-emerald-600">{message}</span> : null}
         </div>
 
-        <div className="h-[600px] w-full rounded-lg border border-zinc-200 dark:border-zinc-800">
+        <div className="relative h-[600px] w-full rounded-lg border border-zinc-200 dark:border-zinc-800">
+          <div className="absolute right-3 top-3 z-20 flex items-center rounded-lg border border-zinc-200 bg-white/95 px-1 py-1 shadow-sm dark:border-zinc-700 dark:bg-zinc-900/95">
+            <button
+              type="button"
+              onClick={() => setTestPanelOpen(true)}
+              title="测试运行 (Alt+R)"
+              className="flex items-center gap-1 rounded-md px-2 py-1 text-xs text-sky-600 hover:bg-sky-50 dark:hover:bg-sky-950/30"
+            >
+              <span>▶</span>
+              <span>测试运行</span>
+              <span className="text-[10px] text-zinc-400">Alt R</span>
+            </button>
+          </div>
           <ReactFlow
             style={{ width: '100%', height: '100%' }}
             fitViewOptions={{ padding: 0.2 }}
