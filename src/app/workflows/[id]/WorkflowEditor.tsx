@@ -506,14 +506,19 @@ export function WorkflowEditor({
           {message ? <span className="text-xs text-emerald-600">{message}</span> : null}
         </div>
 
-        <div className="min-h-[520px] flex-1 rounded-lg border border-zinc-200 dark:border-zinc-800">
+        <div className="h-[600px] w-full rounded-lg border border-zinc-200 dark:border-zinc-800">
           <ReactFlow
+            style={{ width: '100%', height: '100%' }}
+            fitViewOptions={{ padding: 0.2 }}
             nodes={flowNodes}
             edges={edges}
             nodeTypes={nodeTypes}
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
+            onInit={(instance) => {
+              window.requestAnimationFrame(() => instance.fitView({ padding: 0.2 }));
+            }}
             isValidConnection={(connection) => connection.source !== connection.target}
             onNodeClick={(_, node) => {
               setSelectedId(node.id);
