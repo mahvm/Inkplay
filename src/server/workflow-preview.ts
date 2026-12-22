@@ -5,6 +5,8 @@ import {
   type AgentWorkflowDsl,
   type AgentWorkflowNode,
   type AgentWorkflowNodeType,
+  type WorkflowErrorStrategy,
+  type WorkflowRetryConfig,
 } from './workflow-types.ts';
 import { parseWorkflowDsl } from './workflow.ts';
 import {
@@ -69,8 +71,9 @@ export async function runWorkflowPreview(input: {
     let branch = 'next';
     let output: Record<string, unknown> = {};
 
-    switch (node.type) {
-      case 'start':
+    const executeNode = async () => {
+      switch (node.type) {
+        case 'start':
         output = { ...(variables.state as Record<string, unknown>) };
         break;
       case 'llm': {
@@ -204,8 +207,42 @@ export async function runWorkflowPreview(input: {
       case 'loop_start':
       case 'loop_end':
         throw new Error(`测试运行暂不支持节点类型：${WORKFLOW_NODE_REGISTRY[node.type].label}`);
-      default:
-        throw new Error(`测试运行不支持节点类型：${node.type}`);
+        default:
+          throw new Error(`测试运行不支持节点类型：${node.type}`);
+      }
+    };
+
+    const retry = (node.config?.retry ?? {}) as Partial<WorkflowRetryConfig>;
+    const maxAttempts = Math.max(1, Math.min(5, Number(retry.maxAttempts ?? 1)));
+    const delayMs = Math.max(0, Math.min(5000, Number(retry.delayMs ?? 0)));
+    const strategy = String(node.config?.errorStrategy ?? 'none') as WorkflowErrorStrategy;
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        await executeNode();
+        lastError = undefined;
+        break;
+      } catch (error) {
+        lastError = error;
+        if (attempt < maxAttempts && delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+      }
+    }
+    if (lastError) {
+      const errorText = lastError instanceof Error ? lastError.message : String(lastError);
+      if (strategy === 'fail-branch') {
+        branch = 'fail';
+        output = { error: errorText };
+        variables[node.id] = output;
+      } else if (strategy === 'default-value') {
+        branch = 'next';
+        output = { error: errorText, value: node.config?.defaultValue ?? '' };
+        variables[node.id] = output;
+        answer = String(node.config?.defaultValue ?? '');
+      } else {
+        throw lastError;
+      }
     }
 
     if (WORKFLOW_NODE_REGISTRY[node.type]?.declarableOutputs || node.config?.outputs) {

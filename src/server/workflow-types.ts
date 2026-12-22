@@ -1,4 +1,10 @@
 export type WorkflowVarType = 'string' | 'number' | 'boolean' | 'object' | 'array' | 'any';
+export type WorkflowErrorStrategy = 'none' | 'fail-branch' | 'default-value';
+
+export interface WorkflowRetryConfig {
+  maxAttempts: number;
+  delayMs: number;
+}
 export type ValueSelector = string[];
 
 export interface WorkflowVariable {
@@ -310,6 +316,15 @@ export const WORKFLOW_NODE_REGISTRY: Record<
     declarableOutputs: true,
   },
 };
+
+/**
+ * 除终点外，所有节点都可以走 fail 分支。
+ */
+export function getWorkflowNodeHandles(type: AgentWorkflowNodeType): string[] {
+  const handles = WORKFLOW_NODE_REGISTRY[type].handles;
+  if (type === 'end' || type === 'loop_end' || handles.includes('fail')) return handles;
+  return [...handles, 'fail'];
+}
 
 export const DEFAULT_AGENT_WORKFLOW: AgentWorkflowDsl = {
   kind: 'agent-workflow',

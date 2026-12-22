@@ -4,6 +4,7 @@ import { writeSql, writeSqlBatch, writeSqlInsert } from './db-writer.ts';
 import {
   DEFAULT_AGENT_WORKFLOW,
   WORKFLOW_NODE_REGISTRY,
+  getWorkflowNodeHandles,
   type AgentWorkflowDsl,
   type AgentWorkflowNodeType,
   type WorkflowNodeRunEvent,
@@ -162,7 +163,7 @@ export function parseWorkflowDsl(value: unknown): AgentWorkflowDsl {
     const target = byId.get(edge.target);
     if (!source || !target) throw new Error(`工作流连线引用了不存在的节点：${edge.id}`);
     const handle = edge.sourceHandle ?? 'next';
-    if (!WORKFLOW_NODE_REGISTRY[source.type].handles.includes(handle)) {
+    if (!getWorkflowNodeHandles(source.type).includes(handle)) {
       throw new Error(`节点 ${source.id} 不支持出口 ${handle}`);
     }
     if (source.type !== 'end' && target.type === 'start') {

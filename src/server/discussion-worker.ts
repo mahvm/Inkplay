@@ -6,7 +6,9 @@ import {
   type AgentWorkflowDsl,
   type AgentWorkflowEdge,
   type AgentWorkflowNode,
+  type WorkflowErrorStrategy,
   type WorkflowNodeRunEvent,
+  type WorkflowRetryConfig,
 } from './workflow-types.ts';
 import {
   applyOutputDeclarations,
@@ -1288,6 +1290,7 @@ const AgentStateSchema = z.object({
     'false',
     'matched',
     'default',
+    'fail',
     'finalize',
     'end',
   ]),
@@ -2703,10 +2706,53 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       try {
         const stepCount = Number(state.workflowVars?.__workflow_steps ?? 0) + 1;
         if (stepCount > 200) throw new Error('工作流执行步数超过安全上限（200）');
-        const patch = await handler(node, {
+        const retry = (node.config?.retry ?? {}) as Partial<WorkflowRetryConfig>;
+        const maxAttempts = Math.max(1, Math.min(5, Number(retry.maxAttempts ?? 1)));
+        const delayMs = Math.max(0, Math.min(5000, Number(retry.delayMs ?? 0)));
+        const strategy = String(node.config?.errorStrategy ?? 'none') as WorkflowErrorStrategy;
+        const inputState: AgentState = {
           ...state,
           workflowVars: { ...state.workflowVars, __workflow_steps: stepCount },
-        });
+        };
+
+        let patch: Partial<AgentState> | undefined;
+        let lastError: unknown;
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          try {
+            patch = await handler(node, inputState);
+            break;
+          } catch (error) {
+            lastError = error;
+            if (attempt < maxAttempts && delayMs > 0) {
+              await new Promise((resolve) => setTimeout(resolve, delayMs));
+            }
+          }
+        }
+
+        if (!patch) {
+          const errorText = lastError instanceof Error ? lastError.message : String(lastError);
+          if (strategy === 'fail-branch') {
+            patch = {
+              phase: 'fail' as const,
+              workflowVars: {
+                ...state.workflowVars,
+                [node.id]: { error: errorText },
+              },
+            };
+          } else if (strategy === 'default-value') {
+            patch = {
+              phase: 'next' as const,
+              finalText: String(node.config?.defaultValue ?? ''),
+              workflowVars: {
+                ...state.workflowVars,
+                [node.id]: { error: errorText, value: node.config?.defaultValue ?? '' },
+              },
+            };
+          } else {
+            throw lastError;
+          }
+        }
+
         if (WORKFLOW_NODE_REGISTRY[node.type]?.declarableOutputs || node.config?.outputs) {
           const runtime = { state, ...state.workflowVars };
           const outputValues = (patch.workflowVars?.[node.id] as Record<string, unknown>) ?? {};

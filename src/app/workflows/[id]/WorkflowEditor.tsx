@@ -26,6 +26,7 @@ import type {
 } from '@/server/workflow-variables';
 import {
   WORKFLOW_NODE_REGISTRY,
+  getWorkflowNodeHandles,
   type AgentWorkflowDsl,
   type AgentWorkflowNodeType,
 } from '@/server/workflow-types';
@@ -96,7 +97,7 @@ function WorkflowNodeCard({ data, selected }: NodeProps<WorkflowFlowNode>) {
       {data.description ? (
         <div className="mt-1 max-w-56 truncate text-[10px] text-zinc-400">{data.description}</div>
       ) : null}
-      {WORKFLOW_NODE_REGISTRY[data.nodeType].handles.map((handle, index, list) => (
+      {getWorkflowNodeHandles(data.nodeType).map((handle, index, list) => (
         <Handle
           key={handle}
           type="source"
@@ -604,6 +605,12 @@ export function WorkflowEditor({
                     </details>
                   ))}
                 </div>
+                <details className="rounded border border-zinc-200 p-2 text-[11px] dark:border-zinc-800">
+                  <summary className="cursor-pointer">变量快照</summary>
+                  <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-400">
+                    {JSON.stringify(preview.variables, null, 2)}
+                  </pre>
+                </details>
               </div>
             ) : null}
           </div>
@@ -682,6 +689,84 @@ export function WorkflowEditor({
                   );
                 })}
               </div>
+
+              {selectedNode.data.nodeType !== 'end' && selectedNode.data.nodeType !== 'loop_end' ? (
+                <div className="rounded border border-zinc-200 p-2 dark:border-zinc-800">
+                  <div className="mb-1 text-[10px] uppercase tracking-wide text-zinc-400">
+                    错误处理
+                  </div>
+                  {(() => {
+                    const config = readNodeConfig(selectedNode);
+                    const retry = (config.retry ?? {}) as {
+                      maxAttempts?: number;
+                      delayMs?: number;
+                    };
+                    const strategy = String(config.errorStrategy ?? 'none');
+                    return (
+                      <>
+                        <label className="mb-2 block text-xs">
+                          失败策略
+                          <select
+                            value={strategy}
+                            onChange={(event) => patchConfig('errorStrategy', event.target.value)}
+                            className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                          >
+                            <option value="none">中断工作流</option>
+                            <option value="fail-branch">走 fail 分支</option>
+                            <option value="default-value">使用默认值</option>
+                          </select>
+                        </label>
+                        <div className="mb-2 grid grid-cols-2 gap-2">
+                          <label className="block text-xs">
+                            重试次数
+                            <input
+                              type="number"
+                              min={1}
+                              max={5}
+                              value={retry.maxAttempts ?? 1}
+                              onChange={(event) =>
+                                patchConfig('retry', {
+                                  ...retry,
+                                  maxAttempts: Number(event.target.value),
+                                })
+                              }
+                              className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                            />
+                          </label>
+                          <label className="block text-xs">
+                            重试间隔(ms)
+                            <input
+                              type="number"
+                              min={0}
+                              max={5000}
+                              step={100}
+                              value={retry.delayMs ?? 0}
+                              onChange={(event) =>
+                                patchConfig('retry', {
+                                  ...retry,
+                                  delayMs: Number(event.target.value),
+                                })
+                              }
+                              className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                            />
+                          </label>
+                        </div>
+                        {strategy === 'default-value' ? (
+                          <label className="block text-xs">
+                            默认值
+                            <textarea
+                              value={String(config.defaultValue ?? '')}
+                              onChange={(event) => patchConfig('defaultValue', event.target.value)}
+                              className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                              rows={2}
+                            />
+                          </label>
+                        ) : null}
+                      </>
+                    );
+                  })()}
+                </div>
+              ) : null}
 
               {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].inputSlots?.length ? (
                 <div className="rounded border border-zinc-200 p-2 dark:border-zinc-800">
@@ -862,9 +947,9 @@ export function WorkflowEditor({
                   onChange={(event) => patchEdge(edge.id, event.target.value)}
                   className="rounded border border-zinc-200 px-1 py-0.5 dark:border-zinc-700 dark:bg-zinc-950"
                 >
-                  {WORKFLOW_NODE_REGISTRY[
-                    nodes.find((node) => node.id === edge.source)?.data.nodeType ?? 'start'
-                  ].handles.map((handle) => (
+                  {getWorkflowNodeHandles(
+                    nodes.find((node) => node.id === edge.source)?.data.nodeType ?? 'start',
+                  ).map((handle) => (
                     <option key={handle} value={handle}>
                       {handle}
                     </option>
