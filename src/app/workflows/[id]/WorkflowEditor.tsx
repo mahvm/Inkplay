@@ -63,6 +63,9 @@ type StartInputField = {
   label: string;
   type: WorkflowVarType;
   required: boolean;
+  maxLength?: number;
+  defaultValue?: string;
+  hidden?: boolean;
 };
 
 type RunNode = {
@@ -219,6 +222,18 @@ export function WorkflowEditor({
   const [nodeMoreOpen, setNodeMoreOpen] = useState(false);
   const [outputPickerIndex, setOutputPickerIndex] = useState<number | null>(null);
   const [variableSearch, setVariableSearch] = useState('');
+  const [variableModalOpen, setVariableModalOpen] = useState(false);
+  const [variableDraftIndex, setVariableDraftIndex] = useState<number | null>(null);
+  const [variableDraft, setVariableDraft] = useState<StartInputField>({
+    id: '',
+    name: '',
+    label: '',
+    type: 'string',
+    required: false,
+    maxLength: undefined,
+    defaultValue: '',
+    hidden: false,
+  });
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState('');
   const [boundAgentId, setBoundAgentId] = useState(
@@ -502,6 +517,49 @@ export function WorkflowEditor({
 
   function patchStartFields(fields: StartInputField[]) {
     patchConfig('inputs', fields);
+  }
+
+  function openVariableModal(index?: number) {
+    if (!selectedNode) return;
+    const fields = readStartFields(selectedNode);
+    setVariableDraftIndex(index ?? null);
+    setVariableDraft(
+      index === undefined
+        ? {
+            id: `field_${Date.now().toString(36)}`,
+            name: '',
+            label: '',
+            type: 'string',
+            required: false,
+            maxLength: undefined,
+            defaultValue: '',
+            hidden: false,
+          }
+        : { ...fields[index] },
+    );
+    setVariableModalOpen(true);
+  }
+
+  function saveVariableDraft() {
+    if (!selectedNode) return;
+    const name = variableDraft.name.trim();
+    if (!name) return;
+    const field: StartInputField = {
+      ...variableDraft,
+      name,
+      label: variableDraft.label.trim() || name,
+    };
+    const fields = readStartFields(selectedNode);
+    patchStartFields(
+      variableDraftIndex === null
+        ? [...fields, field]
+        : fields.map((item, index) => (index === variableDraftIndex ? field : item)),
+    );
+    setTestInputs((current) => ({
+      ...current,
+      [name]: current[name] ?? field.defaultValue ?? '',
+    }));
+    setVariableModalOpen(false);
   }
 
   function nextNodes(nodeId: string) {
@@ -1182,6 +1240,7 @@ export function WorkflowEditor({
                               : 'border-zinc-200 dark:border-zinc-700'
                           }`}
                           rows={index === 0 ? 4 : 3}
+                          maxLength={field.maxLength || undefined}
                           placeholder={field.label}
                         />
                       </label>
@@ -1487,18 +1546,7 @@ export function WorkflowEditor({
                           <span className="text-xs font-medium">输入变量</span>
                           <button
                             type="button"
-                            onClick={() =>
-                              patchStartFields([
-                                ...readStartFields(selectedNode),
-                                {
-                                  id: `field_${Date.now().toString(36)}`,
-                                  name: `field_${readStartFields(selectedNode).length + 1}`,
-                                  label: '新变量',
-                                  type: 'string',
-                                  required: false,
-                                },
-                              ])
-                            }
+                            onClick={() => openVariableModal()}
                             className="rounded border border-zinc-200 px-2 py-0.5 text-[11px] text-zinc-500 hover:border-blue-400 hover:text-blue-600 dark:border-zinc-700"
                           >
                             + 添加变量
@@ -2090,6 +2138,149 @@ export function WorkflowEditor({
           )}
         </section>
       </aside>
+
+      {variableModalOpen ? (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-zinc-950/50 p-4"
+          onClick={() => setVariableModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-zinc-200 bg-white p-6 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h2 className="mb-5 text-lg font-semibold">
+              {variableDraftIndex === null ? '添加变量' : '编辑变量'}
+            </h2>
+            <div className="space-y-4">
+              <label className="block text-sm">
+                字段类型
+                <div className="mt-1 flex items-center rounded-lg bg-zinc-100 px-3 py-2 dark:bg-zinc-800">
+                  <span className="text-zinc-500">T</span>
+                  <select
+                    value={variableDraft.type}
+                    onChange={(event) =>
+                      setVariableDraft((current) => ({
+                        ...current,
+                        type: event.target.value as WorkflowVarType,
+                      }))
+                    }
+                    className="ml-2 min-w-0 flex-1 bg-transparent text-sm outline-none"
+                  >
+                    <option value="string">文本</option>
+                    <option value="number">数字</option>
+                    <option value="boolean">布尔</option>
+                    <option value="object">对象</option>
+                    <option value="array">数组</option>
+                    <option value="any">任意</option>
+                  </select>
+                  <span className="rounded border border-zinc-200 px-2 py-0.5 text-xs text-zinc-500 dark:border-zinc-700">
+                    {variableDraft.type}
+                  </span>
+                </div>
+              </label>
+              <label className="block text-sm">
+                变量名称
+                <input
+                  value={variableDraft.name}
+                  onChange={(event) =>
+                    setVariableDraft((current) => ({ ...current, name: event.target.value }))
+                  }
+                  placeholder="请输入"
+                  className="mt-1 w-full rounded-lg bg-zinc-100 px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-blue-200 dark:bg-zinc-800"
+                />
+              </label>
+              <label className="block text-sm">
+                显示名称
+                <input
+                  value={variableDraft.label}
+                  onChange={(event) =>
+                    setVariableDraft((current) => ({ ...current, label: event.target.value }))
+                  }
+                  placeholder="请输入"
+                  className="mt-1 w-full rounded-lg bg-zinc-100 px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-blue-200 dark:bg-zinc-800"
+                />
+              </label>
+              <label className="block text-sm">
+                最大长度
+                <input
+                  type="number"
+                  min={0}
+                  value={variableDraft.maxLength ?? ''}
+                  onChange={(event) =>
+                    setVariableDraft((current) => ({
+                      ...current,
+                      maxLength:
+                        event.target.value === '' ? undefined : Number(event.target.value),
+                    }))
+                  }
+                  placeholder="请输入"
+                  className="mt-1 w-full rounded-lg bg-zinc-100 px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-blue-200 dark:bg-zinc-800"
+                />
+              </label>
+              <label className="block text-sm">
+                默认值
+                <input
+                  value={variableDraft.defaultValue ?? ''}
+                  onChange={(event) =>
+                    setVariableDraft((current) => ({
+                      ...current,
+                      defaultValue: event.target.value,
+                    }))
+                  }
+                  placeholder="请输入"
+                  className="mt-1 w-full rounded-lg bg-zinc-100 px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-blue-200 dark:bg-zinc-800"
+                />
+              </label>
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={variableDraft.required}
+                  onChange={(event) =>
+                    setVariableDraft((current) => ({
+                      ...current,
+                      required: event.target.checked,
+                    }))
+                  }
+                  className="h-4 w-4 accent-blue-600"
+                />
+                必填
+              </label>
+              <label className="flex items-center gap-2 text-sm text-zinc-400">
+                <input
+                  type="checkbox"
+                  checked={variableDraft.hidden ?? false}
+                  onChange={(event) =>
+                    setVariableDraft((current) => ({
+                      ...current,
+                      hidden: event.target.checked,
+                    }))
+                  }
+                  className="h-4 w-4 accent-blue-600"
+                />
+                隐藏并预填
+                <span className="text-xs">?</span>
+              </label>
+            </div>
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setVariableModalOpen(false)}
+                className="rounded-lg border border-zinc-200 px-4 py-2 text-sm dark:border-zinc-700"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={saveVariableDraft}
+                disabled={!variableDraft.name.trim()}
+                className="rounded-lg bg-blue-600 px-4 py-2 text-sm text-white disabled:opacity-50"
+              >
+                保存
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {contextMenu ? (
         <div
