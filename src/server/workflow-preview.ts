@@ -13,6 +13,7 @@ import {
   applyOutputDeclarations,
   evaluateWorkflowExpression,
   interpolateWorkflowTemplate,
+  parseWorkflowLiteral,
   readWorkflowPath,
   resolveInputBindings,
 } from './workflow-variables.ts';
@@ -56,6 +57,12 @@ export async function runWorkflowPreview(input: {
 
   const variables: Record<string, unknown> = {
     state: { question: input.inputs.question ?? '', history: input.inputs.history ?? '' },
+    env: Object.fromEntries(
+      (dsl.environment_variables ?? []).map((variable) => [
+        variable.name,
+        parseWorkflowLiteral(variable.value),
+      ]),
+    ),
   };
   const steps: WorkflowPreviewStep[] = [];
   let answer = '';

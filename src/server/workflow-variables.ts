@@ -49,9 +49,11 @@ export function interpolateWorkflowTemplate(
   return String(text ?? '').replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_match, path: string) => {
     const value = path.startsWith('state.')
       ? readWorkflowPath(variables.state, path.slice(6))
-      : path.startsWith('vars.')
-        ? readWorkflowPath(variables, path.slice(5))
-        : readWorkflowPath(variables, path);
+      : path.startsWith('env.')
+        ? readWorkflowPath(variables.env, path.slice(4))
+        : path.startsWith('vars.')
+          ? readWorkflowPath(variables, path.slice(5))
+          : readWorkflowPath(variables, path);
     return value === undefined || value === null ? '' : String(value);
   });
 }
@@ -68,7 +70,9 @@ export function resolveInputBindings(
       const path = String(binding.value ?? '').replace(/^vars\./, '');
       resolved[binding.name] = path.startsWith('state.')
         ? readWorkflowPath(variables.state, path.slice(6))
-        : readWorkflowPath(variables, path);
+        : path.startsWith('env.')
+          ? readWorkflowPath(variables.env, path.slice(4))
+          : readWorkflowPath(variables, path);
     } else if (binding.mode === 'template') {
       resolved[binding.name] = interpolateWorkflowTemplate(String(binding.value ?? ''), variables);
     } else {
@@ -110,12 +114,13 @@ export function evaluateWorkflowExpression(
   if (!text || text === 'true') return true;
   if (text === 'false') return false;
   const match = text.match(
-    /^(state\.[\w.]+|vars\.[\w.]+)\s*(===|==|!==|!=|>=|<=|>|<)\s*(.+)$/,
+    /^(state\.[\w.]+|vars\.[\w.]+|env\.[\w.]+)\s*(===|==|!==|!=|>=|<=|>|<)\s*(.+)$/,
   );
   if (!match) return false;
-  const left =
-    match[1].startsWith('state.')
-      ? readWorkflowPath(variables.state, match[1].slice(6))
+  const left = match[1].startsWith('state.')
+    ? readWorkflowPath(variables.state, match[1].slice(6))
+    : match[1].startsWith('env.')
+      ? readWorkflowPath(variables.env, match[1].slice(4))
       : readWorkflowPath(variables, match[1].slice(5));
   const operator = match[2];
   const right = parseWorkflowLiteral(match[3]);

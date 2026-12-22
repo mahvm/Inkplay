@@ -15,6 +15,15 @@ export interface WorkflowVariable {
   description?: string;
 }
 
+export interface WorkflowEnvVariable {
+  id: string;
+  name: string;
+  type: WorkflowVarType;
+  value: string;
+  description?: string;
+  secret?: boolean;
+}
+
 export type AgentWorkflowNodeType =
   | 'start'
   | 'llm'
@@ -57,6 +66,7 @@ export interface AgentWorkflowEdge {
 export interface AgentWorkflowDsl {
   kind: 'agent-workflow';
   version: number;
+  environment_variables?: WorkflowEnvVariable[];
   graph: {
     startNodeId: string;
     nodes: AgentWorkflowNode[];
@@ -328,7 +338,8 @@ export function getWorkflowNodeHandles(type: AgentWorkflowNodeType): string[] {
 
 export const DEFAULT_AGENT_WORKFLOW: AgentWorkflowDsl = {
   kind: 'agent-workflow',
-  version: 4,
+  version: 5,
+  environment_variables: [],
   graph: {
     startNodeId: 'start',
     nodes: [

@@ -14,6 +14,7 @@ import {
   applyOutputDeclarations,
   evaluateWorkflowExpression,
   interpolateWorkflowTemplate,
+  parseWorkflowLiteral,
   readWorkflowPath,
   resolveInputBindings,
 } from './workflow-variables.ts';
@@ -2922,7 +2923,14 @@ async function run(job: DiscussionWorkerJob, slot: SlotState): Promise<void> {
       finalReason: `工具轮次已达到上限（上限 ${maxRounds} 轮）。`,
       finalAttempt: 0,
       finalText: '',
-      workflowVars: {},
+      workflowVars: {
+        env: Object.fromEntries(
+          (job.workflow.environment_variables ?? []).map((variable) => [
+            variable.name,
+            parseWorkflowLiteral(variable.value),
+          ]),
+        ),
+      },
       phase: 'start',
     };
 

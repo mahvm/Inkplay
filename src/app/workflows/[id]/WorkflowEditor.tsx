@@ -30,6 +30,7 @@ import {
   getWorkflowNodeHandles,
   type AgentWorkflowDsl,
   type AgentWorkflowNodeType,
+  type WorkflowEnvVariable,
 } from '@/server/workflow-types';
 
 type Definition = {
@@ -150,10 +151,12 @@ function flowToDsl(
   nodes: WorkflowFlowNode[],
   edges: Edge[],
   startNodeId: string,
+  environmentVariables: WorkflowEnvVariable[],
 ): AgentWorkflowDsl {
   return {
     kind: 'agent-workflow',
-    version: 3,
+    version: 5,
+    environment_variables: environmentVariables,
     graph: {
       startNodeId,
       nodes: nodes.map((node) => {
@@ -217,11 +220,18 @@ export function WorkflowEditor({
     variables: Record<string, unknown>;
   } | null>(null);
   const [previewError, setPreviewError] = useState('');
+  const [environmentVariables, setEnvironmentVariables] = useState<WorkflowEnvVariable[]>(
+    definition.dsl.environment_variables ?? [],
+  );
   const [testPanelOpen, setTestPanelOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [inspectOpen, setInspectOpen] = useState(false);
+  const [checklistOpen, setChecklistOpen] = useState(false);
+  const [checkErrors, setCheckErrors] = useState<string[]>([]);
+  const [checking, setChecking] = useState(false);
   const [envOpen, setEnvOpen] = useState(false);
+  const [systemVarsOpen, setSystemVarsOpen] = useState(false);
+  const [versionHistoryOpen, setVersionHistoryOpen] = useState(false);
   const [publishMenuOpen, setPublishMenuOpen] = useState(false);
   const [workflowStatus, setWorkflowStatus] = useState(definition.status);
   const [lastSavedAt, setLastSavedAt] = useState(definition.updatedAt);
@@ -266,7 +276,7 @@ export function WorkflowEditor({
       return;
     }
     setDirty(true);
-  }, [name, nodes, edges, startNodeId]);
+  }, [name, nodes, edges, startNodeId, environmentVariables]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -275,7 +285,7 @@ export function WorkflowEditor({
         const res = await fetch(`/api/workflows/${definition.id}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name, dsl: flowToDsl(nodes, edges, startNodeId) }),
+          body: JSON.stringify({ name, dsl: flowToDsl(nodes, edges, startNodeId, environmentVariables) }),
         });
         if (res.ok) {
           setLastSavedAt(new Date().toISOString());
@@ -288,7 +298,7 @@ export function WorkflowEditor({
       }
     }, 800);
     return () => window.clearTimeout(timer);
-  }, [dirty, name, nodes, edges, startNodeId, definition.id]);
+  }, [dirty, name, nodes, edges, startNodeId, environmentVariables, definition.id]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -296,10 +306,14 @@ export function WorkflowEditor({
         event.preventDefault();
         setTestPanelOpen(true);
       }
+      if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'p') {
+        event.preventDefault();
+        void save(true);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [name, nodes, edges, startNodeId, environmentVariables]);
 
   const onConnect = useCallback(
     (connection: Connection) => {
@@ -443,7 +457,7 @@ export function WorkflowEditor({
     setSaving(true);
     setMessage('');
     try {
-      const dsl = flowToDsl(nodes, edges, startNodeId);
+      const dsl = flowToDsl(nodes, edges, startNodeId, environmentVariables);
       const res = await fetch(`/api/workflows/${definition.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -477,7 +491,7 @@ export function WorkflowEditor({
     setPreviewError('');
     setPreview(null);
     try {
-      const dsl = flowToDsl(nodes, edges, startNodeId);
+      const dsl = flowToDsl(nodes, edges, startNodeId, environmentVariables);
       const res = await fetch(`/api/workflows/${definition.id}/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -514,18 +528,38 @@ export function WorkflowEditor({
     router.refresh();
   }
 
-  function clearRuntimeState() {
-    setPreview(null);
-    setPreviewError('');
-    setRuns([]);
-    setSelectedId(null);
-    setNodePanelOpen(false);
-    setTestPanelOpen(false);
-    setSettingsOpen(false);
-    setHistoryOpen(false);
-    setInspectOpen(false);
-    setEnvOpen(false);
-    setPublishMenuOpen(false);
+  async function runChecklist() {
+    setChecking(true);
+    setCheckErrors([]);
+    try {
+      const res = await fetch(`/api/workflows/${definition.id}/validate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dsl: flowToDsl(nodes, edges, startNodeId, environmentVariables) }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { errors?: string[] };
+      setCheckErrors(data.errors ?? []);
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  function addEnvironmentVariable() {
+    setEnvironmentVariables((current) => [
+      ...current,
+      {
+        id: `env_${Date.now().toString(36)}`,
+        name: `ENV_${current.length + 1}`,
+        type: 'string',
+        value: '',
+      },
+    ]);
+  }
+
+  function patchEnvironmentVariable(id: string, patch: Partial<WorkflowEnvVariable>) {
+    setEnvironmentVariables((current) =>
+      current.map((item) => (item.id === id ? { ...item, ...patch } : item)),
+    );
   }
 
   return (
@@ -555,16 +589,22 @@ export function WorkflowEditor({
           <div className="h-4 w-px bg-zinc-200 dark:bg-zinc-700" />
           <button
             type="button"
-            onClick={() => setInspectOpen((current) => !current)}
-            title="变量检查"
+            onClick={() => {
+              setHistoryOpen((current) => !current);
+              void loadRuns();
+            }}
+            title="运行历史"
             className="px-2 py-1.5 text-xs text-zinc-500 hover:text-zinc-800"
           >
             ◴
           </button>
           <button
             type="button"
-            onClick={() => setSettingsOpen((current) => !current)}
-            title="工作流设置"
+            onClick={() => {
+              setChecklistOpen((current) => !current);
+              void runChecklist();
+            }}
+            title="检查清单"
             className="rounded-r-full px-2 py-1.5 text-xs text-zinc-500 hover:text-zinc-800"
           >
             ≡
@@ -583,9 +623,9 @@ export function WorkflowEditor({
           <div className="h-4 w-px bg-zinc-200 dark:bg-zinc-700" />
           <button
             type="button"
-            onClick={clearRuntimeState}
-            title="清除调试状态"
-            className="rounded-r-full px-2 py-1.5 text-xs text-zinc-500 hover:text-red-600"
+            onClick={() => setSystemVarsOpen((current) => !current)}
+            title="系统变量"
+            className="rounded-r-full px-2 py-1.5 text-xs text-zinc-500 hover:text-zinc-800"
           >
             ⊠
           </button>
@@ -601,68 +641,95 @@ export function WorkflowEditor({
             发布 ▾
           </button>
           {publishMenuOpen ? (
-            <div className="absolute right-0 top-9 z-50 w-40 rounded-lg border border-zinc-200 bg-white p-1 text-xs shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
-              <button
-                type="button"
-                onClick={() => {
-                  setPublishMenuOpen(false);
-                  void save(false);
-                }}
-                className="block w-full rounded px-2 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800"
-              >
-                保存
-              </button>
+            <div className="absolute right-0 top-9 z-50 w-80 rounded-xl border border-zinc-200 bg-white p-3 text-xs shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
+              <div className="mb-2 flex items-center gap-2 text-zinc-500">
+                <span className="h-2 w-2 rounded-full border border-zinc-300" />
+                {workflowStatus === 'published' ? '已发布' : '尚未发布'}
+              </div>
               <button
                 type="button"
                 onClick={() => {
                   setPublishMenuOpen(false);
                   void save(true);
                 }}
-                className="block w-full rounded px-2 py-1.5 text-left text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/30"
+                className="mb-2 w-full rounded-lg bg-blue-600 px-3 py-2 text-center font-medium text-white"
               >
-                发布并应用
+                发布 Ctrl Shift P
               </button>
+              <div className="mb-2 text-zinc-400">
+                自动保存 ·{' '}
+                {dirty ? '几秒前' : new Date(lastSavedAt).toLocaleTimeString('zh-CN')}
+              </div>
+              <div className="border-t border-zinc-200 pt-2 dark:border-zinc-800">
+                <div className="rounded px-2 py-1.5 text-zinc-300 dark:text-zinc-600">打开 Web 应用 ↗</div>
+                <div className="rounded px-2 py-1.5 text-zinc-300 dark:text-zinc-600">访问入口 ↗</div>
+                <div className="rounded px-2 py-1.5 text-zinc-300 dark:text-zinc-600">发布到 Marketplace ↗</div>
+                <div className="rounded px-2 py-1.5 text-zinc-300 dark:text-zinc-600">工作流作为工具</div>
+              </div>
+              <div className="mt-2 border-t border-zinc-200 pt-2 dark:border-zinc-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPublishMenuOpen(false);
+                    setSettingsOpen(true);
+                  }}
+                  className="w-full rounded px-2 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                >
+                  工作流设置
+                </button>
+              </div>
             </div>
           ) : null}
         </div>
 
         <button
           type="button"
-          onClick={() => {
-            setHistoryOpen((current) => !current);
-            void loadRuns();
-          }}
-          title="运行历史"
+          onClick={() => setVersionHistoryOpen((current) => !current)}
+          title="版本历史"
           className="rounded-full border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-500 shadow-sm dark:border-zinc-700 dark:bg-zinc-900"
         >
           ↺
         </button>
       </div>
 
-        {inspectOpen ? (
-          <div className="absolute right-3 top-11 z-50 w-80 rounded-lg border border-zinc-200 bg-white p-3 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-xs font-medium">变量检查</span>
+        {checklistOpen ? (
+          <div className="absolute right-3 top-11 z-50 w-[560px] rounded-xl border border-zinc-200 bg-white p-4 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
+            <div className="mb-3 flex items-center justify-between">
+              <span className="text-xs font-medium">检查清单</span>
               <button
                 type="button"
-                onClick={() => setInspectOpen(false)}
+                onClick={() => setChecklistOpen(false)}
                 className="text-xs text-zinc-400"
               >
                 ×
               </button>
             </div>
-            {preview ? (
-              <pre className="max-h-72 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-500">
-                {JSON.stringify(preview.variables, null, 2)}
-              </pre>
+            {checking ? (
+              <p className="py-10 text-center text-xs text-zinc-400">检查中…</p>
+            ) : checkErrors.length === 0 ? (
+              <div className="py-10 text-center">
+                <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-lg border border-zinc-200 text-zinc-400 dark:border-zinc-700">
+                  ✓
+                </div>
+                <div className="text-sm">所有问题均已解决</div>
+              </div>
             ) : (
-              <p className="text-xs text-zinc-400">运行测试后查看变量快照。</p>
+              <div className="space-y-2">
+                {checkErrors.map((error, index) => (
+                  <div
+                    key={`${error}-${index}`}
+                    className="rounded-lg border border-red-200 bg-red-50 p-2 text-xs text-red-600 dark:border-red-900 dark:bg-red-950/30"
+                  >
+                    {error}
+                  </div>
+                ))}
+              </div>
             )}
           </div>
         ) : null}
 
         {envOpen ? (
-          <div className="absolute right-3 top-11 z-50 w-72 rounded-lg border border-zinc-200 bg-white p-3 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
+          <div className="absolute right-3 top-11 z-50 w-[560px] rounded-xl border border-zinc-200 bg-white p-4 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
             <div className="mb-2 flex items-center justify-between">
               <span className="text-xs font-medium">环境变量</span>
               <button
@@ -673,7 +740,65 @@ export function WorkflowEditor({
                 ×
               </button>
             </div>
-            <p className="text-xs text-zinc-400">当前工作流还没有环境变量。</p>
+            <p className="mb-3 text-xs leading-5 text-zinc-400">
+              环境变量是一种存储敏感信息的方法，如 API 密钥、数据库密码等。它们被存储在工作流中，以便在不同环境中共享。
+            </p>
+            <button
+              type="button"
+              onClick={addEnvironmentVariable}
+              className="mb-3 rounded-lg bg-blue-600 px-3 py-1.5 text-xs text-white"
+            >
+              + 添加环境变量
+            </button>
+            <div className="max-h-80 space-y-2 overflow-y-auto">
+              {environmentVariables.map((variable) => (
+                <div
+                  key={variable.id}
+                  className="grid grid-cols-[1fr_96px_1fr_24px] gap-2 rounded-lg border border-zinc-200 p-2 dark:border-zinc-800"
+                >
+                  <input
+                    value={variable.name}
+                    onChange={(event) =>
+                      patchEnvironmentVariable(variable.id, { name: event.target.value })
+                    }
+                    className="min-w-0 rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                  />
+                  <select
+                    value={variable.type}
+                    onChange={(event) =>
+                      patchEnvironmentVariable(variable.id, {
+                        type: event.target.value as WorkflowEnvVariable['type'],
+                      })
+                    }
+                    className="rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                  >
+                    {['string', 'number', 'boolean', 'object', 'array', 'any'].map((type) => (
+                      <option key={type} value={type}>
+                        {type}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    value={variable.value}
+                    onChange={(event) =>
+                      patchEnvironmentVariable(variable.id, { value: event.target.value })
+                    }
+                    className="min-w-0 rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEnvironmentVariables((current) =>
+                        current.filter((item) => item.id !== variable.id),
+                      )
+                    }
+                    className="text-xs text-red-500"
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
           </div>
         ) : null}
 
@@ -716,9 +841,9 @@ export function WorkflowEditor({
         ) : null}
 
         {historyOpen ? (
-          <div className="absolute right-3 top-11 z-50 max-h-80 w-80 overflow-y-auto rounded-lg border border-zinc-200 bg-white p-3 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-xs font-medium">运行历史</span>
+          <div className="absolute right-3 top-11 z-50 max-h-[520px] w-[420px] overflow-y-auto rounded-xl border border-zinc-200 bg-white p-4 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
+            <div className="mb-3 flex items-center justify-between">
+              <span className="text-sm font-medium">运行历史</span>
               <button
                 type="button"
                 onClick={() => setHistoryOpen(false)}
@@ -731,15 +856,67 @@ export function WorkflowEditor({
               <p className="text-xs text-zinc-400">还没有运行记录。</p>
             ) : (
               runs.map((run) => (
-                <div
-                  key={run.id}
-                  className="mb-1 rounded border border-zinc-200 p-2 text-[11px] dark:border-zinc-800"
-                >
-                  第 {run.turnNo} 轮 · {run.agentId.slice(0, 6)} · {run.status} ·{' '}
-                  {new Date(run.startedAt).toLocaleTimeString('zh-CN')}
+                <div key={run.id} className="mb-3 rounded-lg border border-zinc-100 p-3 dark:border-zinc-800">
+                  <div className="flex items-center gap-2 text-sm">
+                    <span className="text-emerald-500">✓</span>
+                    <span>Test Run ({new Date(run.startedAt).toLocaleTimeString('zh-CN')})</span>
+                  </div>
+                  <div className="mt-1 pl-6 text-xs text-zinc-400">
+                    {run.agentId.slice(0, 6)} · {run.status}
+                  </div>
                 </div>
               ))
             )}
+          </div>
+        ) : null}
+
+        {systemVarsOpen ? (
+          <div className="absolute right-3 top-11 z-50 w-[520px] rounded-xl border border-zinc-200 bg-white p-4 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-sm font-medium">系统变量</span>
+              <button
+                type="button"
+                onClick={() => setSystemVarsOpen(false)}
+                className="text-xs text-zinc-400"
+              >
+                ×
+              </button>
+            </div>
+            <p className="mb-3 text-xs leading-5 text-zinc-400">
+              系统变量是全局变量，在类型匹配时无需连线即可被任意节点引用，例如用户 ID 和工作流 ID。
+            </p>
+            {[
+              ['sys.user_id', 'String', '用户 ID'],
+              ['sys.app_id', 'String', '应用 ID'],
+              ['sys.workflow_id', 'String', '工作流 ID'],
+              ['sys.workflow_run_id', 'String', '工作流运行 ID'],
+              ['sys.timestamp', 'Number', '应用开始运行的时间戳'],
+            ].map(([name, type, desc]) => (
+              <div key={name} className="mb-2 rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+                <div className="text-sm">
+                  <span className="mr-2 text-orange-500">⊠</span>
+                  <span className="font-mono">{name}</span>
+                  <span className="ml-2 text-xs text-zinc-400">{type}</span>
+                </div>
+                <div className="mt-1 pl-6 text-xs text-zinc-400">{desc}</div>
+              </div>
+            ))}
+          </div>
+        ) : null}
+
+        {versionHistoryOpen ? (
+          <div className="absolute right-3 top-11 z-50 w-80 rounded-xl border border-zinc-200 bg-white p-4 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
+            <div className="mb-3 flex items-center justify-between">
+              <span className="text-sm font-medium">版本历史</span>
+              <button
+                type="button"
+                onClick={() => setVersionHistoryOpen(false)}
+                className="text-xs text-zinc-400"
+              >
+                ×
+              </button>
+            </div>
+            <p className="text-xs text-zinc-400">这个个人版暂不保存历史版本。</p>
           </div>
         ) : null}
 

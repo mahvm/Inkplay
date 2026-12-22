@@ -149,6 +149,13 @@ export function parseWorkflowDsl(value: unknown): AgentWorkflowDsl {
   if (!dsl.graph || !Array.isArray(dsl.graph.nodes) || !Array.isArray(dsl.graph.edges)) {
     throw new Error('工作流图结构不完整');
   }
+  if (!Array.isArray(dsl.environment_variables)) dsl.environment_variables = [];
+  const envNames = new Set<string>();
+  for (const variable of dsl.environment_variables) {
+    if (!variable?.name?.trim()) throw new Error('环境变量名不能为空');
+    if (envNames.has(variable.name)) throw new Error(`环境变量重名：${variable.name}`);
+    envNames.add(variable.name);
+  }
   if (!dsl.graph.nodes.some((node) => node.id === dsl.graph.startNodeId)) {
     throw new Error('工作流起始节点不存在');
   }
