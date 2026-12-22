@@ -19,6 +19,7 @@ import {
   type Node,
   type NodeProps,
 } from '@xyflow/react';
+import type { WorkflowPreviewStep } from '@/server/workflow-preview';
 import {
   WORKFLOW_NODE_REGISTRY,
   type AgentWorkflowDsl,
@@ -198,6 +199,15 @@ export function WorkflowEditor({
     agents.find((agent) => agent.workflowId === definition.id)?.id ?? '',
   );
   const [runs, setRuns] = useState<WorkflowRun[]>([]);
+  const [testInputs, setTestInputs] = useState({ question: '', history: '' });
+  const [testAgentId, setTestAgentId] = useState(agents[0]?.id ?? '');
+  const [testing, setTesting] = useState(false);
+  const [preview, setPreview] = useState<{
+    answer: string;
+    steps: WorkflowPreviewStep[];
+    variables: Record<string, unknown>;
+  } | null>(null);
+  const [previewError, setPreviewError] = useState('');
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -372,11 +382,42 @@ export function WorkflowEditor({
           return false;
         }
       }
-      setMessage(publish ? '已发布' : '已保存草稿');
+      setMessage(publish ? '已保存并应用' : '已保存');
       router.refresh();
       return true;
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function runTest() {
+    setTesting(true);
+    setPreviewError('');
+    setPreview(null);
+    try {
+      const dsl = flowToDsl(nodes, edges, startNodeId);
+      const res = await fetch(`/api/workflows/${definition.id}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dsl, agentId: testAgentId, inputs: testInputs }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        answer?: string;
+        steps?: WorkflowPreviewStep[];
+        variables?: Record<string, unknown>;
+        error?: string;
+      };
+      if (!res.ok) {
+        setPreviewError(data.error ?? '测试运行失败');
+        return;
+      }
+      setPreview({
+        answer: data.answer ?? '',
+        steps: data.steps ?? [],
+        variables: data.variables ?? {},
+      });
+    } finally {
+      setTesting(false);
     }
   }
 
@@ -464,6 +505,88 @@ export function WorkflowEditor({
       </div>
 
       <aside className="space-y-4 rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
+        <section className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+          <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">测试运行</h2>
+          <div className="mt-2 space-y-2">
+            <label className="block text-xs">
+              测试智能体
+              <select
+                value={testAgentId}
+                onChange={(event) => setTestAgentId(event.target.value)}
+                className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+              >
+                <option value="">选择智能体</option>
+                {agents.map((agent) => (
+                  <option key={agent.id} value={agent.id}>
+                    {agent.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block text-xs">
+              用户问题
+              <textarea
+                value={testInputs.question}
+                onChange={(event) =>
+                  setTestInputs((current) => ({ ...current, question: event.target.value }))
+                }
+                className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                rows={3}
+                placeholder="输入本次测试的问题"
+              />
+            </label>
+            <label className="block text-xs">
+              历史记录（可选）
+              <textarea
+                value={testInputs.history}
+                onChange={(event) =>
+                  setTestInputs((current) => ({ ...current, history: event.target.value }))
+                }
+                className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                rows={2}
+                placeholder="粘贴需要传入的历史上下文"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={() => void runTest()}
+              disabled={testing || !testAgentId}
+              className="w-full rounded bg-zinc-900 px-2 py-1.5 text-xs text-white disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
+            >
+              {testing ? '运行中…' : '运行测试'}
+            </button>
+            {previewError ? <div className="text-xs text-red-500">{previewError}</div> : null}
+            {preview ? (
+              <div className="space-y-2">
+                <div className="rounded bg-zinc-50 p-2 text-xs dark:bg-zinc-950">
+                  <div className="mb-1 text-[10px] uppercase tracking-wide text-zinc-400">
+                    最终输出
+                  </div>
+                  <div className="whitespace-pre-wrap">{preview.answer || '(空)'}</div>
+                </div>
+                <div className="max-h-64 space-y-1 overflow-y-auto">
+                  {preview.steps.map((step, index) => (
+                    <details
+                      key={`${step.nodeId}-${index}`}
+                      className="rounded border border-zinc-200 p-2 text-[11px] dark:border-zinc-800"
+                    >
+                      <summary className="cursor-pointer">
+                        {step.nodeType} · {step.nodeId} · {step.branch} · {step.durationMs}ms
+                      </summary>
+                      <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-400">
+                        输入 {JSON.stringify(step.input)}
+                      </pre>
+                      <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-400">
+                        输出 {JSON.stringify(step.output)}
+                      </pre>
+                    </details>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </section>
+
         <section>
           <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">节点配置</h2>
           {selectedNode ? (
