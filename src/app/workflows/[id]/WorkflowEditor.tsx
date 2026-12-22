@@ -198,6 +198,8 @@ export function WorkflowEditor({
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>(initial.edges);
   const [startNodeId, setStartNodeId] = useState(definition.dsl.graph.startNodeId);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [nodePanelOpen, setNodePanelOpen] = useState(false);
+  const [nodePanelTab, setNodePanelTab] = useState<'settings' | 'lastRun'>('settings');
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState('');
   const [boundAgentId, setBoundAgentId] = useState(
@@ -220,6 +222,7 @@ export function WorkflowEditor({
   } | null>(null);
 
   const selectedNode = nodes.find((node) => node.id === selectedId) ?? null;
+  const selectedRunNode = runs[0]?.nodes.find((node) => node.nodeId === selectedId) ?? null;
   const nodeStatusById = useMemo(() => {
     const map = new Map<string, string>();
     for (const node of runs[0]?.nodes ?? []) map.set(node.nodeId, node.status);
@@ -504,9 +507,14 @@ export function WorkflowEditor({
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
             isValidConnection={(connection) => connection.source !== connection.target}
-            onNodeClick={(_, node) => setSelectedId(node.id)}
+            onNodeClick={(_, node) => {
+              setSelectedId(node.id);
+              setNodePanelOpen(true);
+              setNodePanelTab('settings');
+            }}
             onPaneClick={() => {
               setSelectedId(null);
+              setNodePanelOpen(false);
               setContextMenu(null);
             }}
             onPaneContextMenu={(event) => {
@@ -516,6 +524,8 @@ export function WorkflowEditor({
             onNodeContextMenu={(event, node) => {
               event.preventDefault();
               setSelectedId(node.id);
+              setNodePanelOpen(true);
+              setNodePanelTab('settings');
               setContextMenu({ x: event.clientX, y: event.clientY, nodeId: node.id });
             }}
             fitView
@@ -616,10 +626,50 @@ export function WorkflowEditor({
           </div>
         </section>
 
-        <section>
-          <h2 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">节点配置</h2>
+        <section
+          className={
+            nodePanelOpen
+              ? 'fixed right-4 top-4 z-40 max-h-[calc(100vh-2rem)] w-[400px] overflow-y-auto rounded-xl border border-zinc-200 bg-white p-4 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900'
+              : 'hidden'
+          }
+        >
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <div className="flex gap-1">
+              <button
+                type="button"
+                onClick={() => setNodePanelTab('settings')}
+                className={`rounded px-2 py-1 text-xs ${
+                  nodePanelTab === 'settings'
+                    ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
+                    : 'text-zinc-500'
+                }`}
+              >
+                设置
+              </button>
+              <button
+                type="button"
+                onClick={() => setNodePanelTab('lastRun')}
+                className={`rounded px-2 py-1 text-xs ${
+                  nodePanelTab === 'lastRun'
+                    ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
+                    : 'text-zinc-500'
+                }`}
+              >
+                上次运行
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => setNodePanelOpen(false)}
+              className="rounded px-2 py-1 text-xs text-zinc-400 hover:text-zinc-700"
+            >
+              ×
+            </button>
+          </div>
           {selectedNode ? (
             <div className="mt-3 space-y-2">
+              {nodePanelTab === 'settings' ? (
+                <div className="space-y-2">
               <label className="block text-xs">
                 名称
                 <input
@@ -928,6 +978,51 @@ export function WorkflowEditor({
                   删除节点
                 </button>
               ) : null}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <div className="text-xs font-medium">
+                    {selectedNode.data.label} · {selectedNode.data.nodeType}
+                  </div>
+                  {selectedRunNode ? (
+                    <>
+                      <div className="rounded border border-zinc-200 p-2 text-[11px] dark:border-zinc-800">
+                        <div className="flex justify-between">
+                          <span>状态</span>
+                          <span>{selectedRunNode.status}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span>分支</span>
+                          <span>{selectedRunNode.branch ?? '-'}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span>耗时</span>
+                          <span>{selectedRunNode.durationMs}ms</span>
+                        </div>
+                      </div>
+                      <details className="rounded border border-zinc-200 p-2 text-[11px] dark:border-zinc-800">
+                        <summary className="cursor-pointer">输入</summary>
+                        <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-400">
+                          {selectedRunNode.inputJson}
+                        </pre>
+                      </details>
+                      <details className="rounded border border-zinc-200 p-2 text-[11px] dark:border-zinc-800">
+                        <summary className="cursor-pointer">输出</summary>
+                        <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap text-[10px] text-zinc-400">
+                          {selectedRunNode.outputJson}
+                        </pre>
+                      </details>
+                      {selectedRunNode.error ? (
+                        <div className="rounded bg-red-50 p-2 text-[11px] text-red-600 dark:bg-red-950/30">
+                          {selectedRunNode.error}
+                        </div>
+                      ) : null}
+                    </>
+                  ) : (
+                    <p className="text-xs text-zinc-400">这个节点还没有运行记录。</p>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             <p className="mt-2 text-xs text-zinc-400">点击画布上的节点进行配置。</p>
