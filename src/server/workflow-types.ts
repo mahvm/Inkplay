@@ -118,9 +118,9 @@ export const WORKFLOW_NODE_REGISTRY: Record<
   WorkflowNodeDefinition
 > = {
   start: {
-    label: '开始',
+    label: '用户输入',
     category: '基础',
-    description: '声明本轮输入变量与运行入口。',
+    description: '定义工作流启动的输入参数。',
     handles: ['next'],
     outputs: [
       { key: 'question', label: '用户问题', type: 'string' },
@@ -133,7 +133,6 @@ export const WORKFLOW_NODE_REGISTRY: Record<
       { name: 'question', label: '用户问题', type: 'string', required: true },
       { name: 'history', label: '历史记录', type: 'string' },
     ],
-    declarableOutputs: true,
   },
   llm: {
     label: '模型调用',
@@ -343,7 +342,7 @@ export const DEFAULT_AGENT_WORKFLOW: AgentWorkflowDsl = {
   graph: {
     startNodeId: 'start',
     nodes: [
-      { id: 'start', type: 'start', title: '开始' },
+      { id: 'start', type: 'start', title: '用户输入' },
       { id: 'llm', type: 'llm', title: '模型调用', config: { toolChoice: 'none' } },
       { id: 'end', type: 'end', title: '结束' },
     ],

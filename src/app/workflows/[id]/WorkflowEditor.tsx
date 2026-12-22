@@ -1440,7 +1440,7 @@ export function WorkflowEditor({
                     {selectedNode.data.nodeType === 'start' ? (
                       <section>
                         <div className="mb-2 flex items-center justify-between">
-                          <span className="text-xs font-medium">输入字段</span>
+                          <span className="text-xs font-medium">输入变量</span>
                           <button
                             type="button"
                             onClick={() =>
@@ -1449,94 +1449,96 @@ export function WorkflowEditor({
                                 {
                                   id: `field_${Date.now().toString(36)}`,
                                   name: `field_${readStartFields(selectedNode).length + 1}`,
-                                  label: '新字段',
+                                  label: '新变量',
                                   type: 'string',
                                   required: false,
                                 },
                               ])
                             }
-                            className="text-base leading-none text-zinc-400 hover:text-blue-600"
+                            className="rounded border border-zinc-200 px-2 py-0.5 text-[11px] text-zinc-500 hover:border-blue-400 hover:text-blue-600 dark:border-zinc-700"
                           >
-                            +
+                            + 添加变量
                           </button>
                         </div>
                         <div className="space-y-2">
                           {readStartFields(selectedNode).map((field, index) => (
-                            <div key={field.id} className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
-                              <div className="flex items-center gap-2 text-xs">
-                                <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500 dark:bg-zinc-800">
-                                  x
-                                </span>
+                            <div
+                              key={field.id}
+                              className="flex items-center gap-2 rounded-lg border border-zinc-200 px-3 py-2 text-xs dark:border-zinc-800"
+                            >
+                              <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-blue-600 font-mono text-[10px] text-white">
+                                {field.type.slice(0, 1).toUpperCase()}
+                              </span>
+                              <input
+                                value={field.name}
+                                onChange={(event) =>
+                                  patchStartFields(
+                                    readStartFields(selectedNode).map((item, i) =>
+                                      i === index ? { ...item, name: event.target.value } : item,
+                                    ),
+                                  )
+                                }
+                                className="w-24 border-b border-zinc-200 bg-transparent font-mono outline-none dark:border-zinc-700"
+                              />
+                              <span className="text-zinc-300">·</span>
+                              <input
+                                value={field.label}
+                                onChange={(event) =>
+                                  patchStartFields(
+                                    readStartFields(selectedNode).map((item, i) =>
+                                      i === index ? { ...item, label: event.target.value } : item,
+                                    ),
+                                  )
+                                }
+                                className="min-w-0 flex-1 border-b border-zinc-200 bg-transparent outline-none dark:border-zinc-700"
+                              />
+                              <label className="flex items-center gap-1 text-[11px] text-zinc-400">
                                 <input
-                                  value={field.name}
-                                  onChange={(event) =>
-                                    patchStartFields(
-                                      readStartFields(selectedNode).map((item, i) =>
-                                        i === index ? { ...item, name: event.target.value } : item,
-                                      ),
-                                    )
-                                  }
-                                  className="w-28 border-b border-zinc-200 bg-transparent font-mono outline-none dark:border-zinc-700"
-                                />
-                                <span className="font-mono text-[11px] text-zinc-400">{field.name}</span>
-                                <label className="ml-auto flex items-center gap-1 text-[11px] text-zinc-400">
-                                  <input
-                                    type="checkbox"
-                                    checked={field.required}
-                                    onChange={(event) =>
-                                      patchStartFields(
-                                        readStartFields(selectedNode).map((item, i) =>
-                                          i === index ? { ...item, required: event.target.checked } : item,
-                                        ),
-                                      )
-                                    }
-                                  />
-                                  必填
-                                </label>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    patchStartFields(
-                                      readStartFields(selectedNode).filter((_, i) => i !== index),
-                                    )
-                                  }
-                                  className="text-zinc-400 hover:text-red-600"
-                                >
-                                  ×
-                                </button>
-                              </div>
-                              <div className="mt-2 grid grid-cols-[1fr_110px] gap-2">
-                                <input
-                                  value={field.label}
-                                  onChange={(event) =>
-                                    patchStartFields(
-                                      readStartFields(selectedNode).map((item, i) =>
-                                        i === index ? { ...item, label: event.target.value } : item,
-                                      ),
-                                    )
-                                  }
-                                  className="rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                                />
-                                <select
-                                  value={field.type}
+                                  type="checkbox"
+                                  checked={field.required}
                                   onChange={(event) =>
                                     patchStartFields(
                                       readStartFields(selectedNode).map((item, i) =>
                                         i === index
-                                          ? { ...item, type: event.target.value as WorkflowVarType }
+                                          ? { ...item, required: event.target.checked }
                                           : item,
                                       ),
                                     )
                                   }
-                                  className="rounded border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                                >
-                                  {['string', 'number', 'boolean', 'object', 'array', 'any'].map((type) => (
-                                    <option key={type} value={type}>
-                                      {type}
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
+                                />
+                                必填
+                              </label>
+                              <select
+                                value={field.type}
+                                onChange={(event) =>
+                                  patchStartFields(
+                                    readStartFields(selectedNode).map((item, i) =>
+                                      i === index
+                                        ? { ...item, type: event.target.value as WorkflowVarType }
+                                        : item,
+                                    ),
+                                  )
+                                }
+                                className="rounded border border-zinc-200 px-1 py-0.5 text-[10px] dark:border-zinc-700 dark:bg-zinc-950"
+                              >
+                                {['string', 'number', 'boolean', 'object', 'array', 'any'].map((type) => (
+                                  <option key={type} value={type}>
+                                    {type}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                title="删除变量"
+                                onClick={() =>
+                                  patchStartFields(
+                                    readStartFields(selectedNode).filter((_, i) => i !== index),
+                                  )
+                                }
+                                className="rounded border border-red-200 px-1.5 py-0.5 text-[10px] text-red-600 hover:bg-red-50 dark:border-red-900 dark:hover:bg-red-950/30"
+                              >
+                                删除
+                              </button>
                             </div>
                           ))}
                         </div>
@@ -1805,6 +1807,7 @@ export function WorkflowEditor({
                       ) : null}
                     </section>
 
+                    {selectedNode.data.nodeType !== 'start' ? (
                     <details className="rounded-lg border border-zinc-200 p-3 text-xs dark:border-zinc-800">
                       <summary className="cursor-pointer text-zinc-400">高级</summary>
                       <div className="mt-2 space-y-2">
@@ -1833,6 +1836,7 @@ export function WorkflowEditor({
                         </label>
                       </div>
                     </details>
+                    ) : null}
                   </div>
                 ) : (
                   <div className="space-y-3">
@@ -1852,11 +1856,26 @@ export function WorkflowEditor({
                             <div>0 tokens</div>
                           </div>
                         </div>
-                        {[
-                          ['输入', selectedRunNode.inputJson],
-                          ['数据处理', JSON.stringify({ branch: selectedRunNode.branch, durationMs: selectedRunNode.durationMs }, null, 2)],
-                          ['输出', selectedRunNode.outputJson],
-                        ].map(([label, text]) => (
+                        {(() => {
+                          const sections: [string, string][] = [
+                            ['输入', selectedRunNode.inputJson],
+                            [
+                              '数据处理',
+                              JSON.stringify(
+                                {
+                                  branch: selectedRunNode.branch,
+                                  durationMs: selectedRunNode.durationMs,
+                                },
+                                null,
+                                2,
+                              ),
+                            ],
+                          ];
+                          if (selectedNode.data.nodeType !== 'start') {
+                            sections.push(['输出', selectedRunNode.outputJson]);
+                          }
+                          return sections;
+                        })().map(([label, text]) => (
                           <details key={label} className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
                             <summary className="flex cursor-pointer items-center justify-between text-xs">
                               <span>{label}</span>
