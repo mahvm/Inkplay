@@ -140,8 +140,9 @@ export const WORKFLOW_NODE_REGISTRY: Record<
     description: '调用模型生成文本或工具调用。',
     handles: ['act', 'next'],
     outputs: [
-      { key: 'text', label: '输出文本', type: 'string' },
-      { key: 'toolCalls', label: '工具调用数', type: 'number' },
+      { key: 'text', label: '生成内容', type: 'string' },
+      { key: 'reasoning_content', label: '推理内容', type: 'string' },
+      { key: 'usage', label: '模型用量信息', type: 'object' },
     ],
     fields: [
       { key: 'prompt', label: '追加提示词', type: 'textarea' },

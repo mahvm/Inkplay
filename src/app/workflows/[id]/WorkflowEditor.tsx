@@ -68,6 +68,13 @@ type StartInputField = {
   hidden?: boolean;
 };
 
+type LlmMessage = {
+  id: string;
+  role: 'system' | 'user' | 'assistant';
+  text: string;
+  jinja: boolean;
+};
+
 type RunNode = {
   nodeId: string;
   nodeType: string;
@@ -222,6 +229,7 @@ export function WorkflowEditor({
   const [nodeMoreOpen, setNodeMoreOpen] = useState(false);
   const [outputPickerIndex, setOutputPickerIndex] = useState<number | null>(null);
   const [variableSearch, setVariableSearch] = useState('');
+  const [messagePickerIndex, setMessagePickerIndex] = useState<number | null>(null);
   const [variableModalOpen, setVariableModalOpen] = useState(false);
   const [variableDraftIndex, setVariableDraftIndex] = useState<number | null>(null);
   const [variableDraft, setVariableDraft] = useState<StartInputField>({
@@ -525,6 +533,30 @@ export function WorkflowEditor({
 
   function patchStartFields(fields: StartInputField[]) {
     patchConfig('inputs', fields);
+  }
+
+  function readLlmMessages(node: WorkflowFlowNode): LlmMessage[] {
+    const value = readNodeConfig(node).messages;
+    if (Array.isArray(value) && value.length > 0) return value as LlmMessage[];
+    const prompt = String(readNodeConfig(node).prompt ?? '');
+    return [
+      {
+        id: 'system',
+        role: 'system',
+        text: prompt,
+        jinja: true,
+      },
+      {
+        id: 'user',
+        role: 'user',
+        text: '{{state.question}}',
+        jinja: true,
+      },
+    ];
+  }
+
+  function patchLlmMessages(messages: LlmMessage[]) {
+    patchConfig('messages', messages);
   }
 
   function openVariableModal(index?: number) {
@@ -1645,7 +1677,345 @@ export function WorkflowEditor({
                       </section>
                     ) : null}
 
-                    {selectedNode.data.nodeType !== 'start' && WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].fields.length > 0 ? (
+                    {selectedNode.data.nodeType === 'llm' ? (
+                      <div className="space-y-4">
+                        <section>
+                          <div className="mb-2 text-xs font-medium">
+                            模型 <span className="text-red-500">*</span>
+                          </div>
+                          <div className="flex items-center gap-2 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 dark:border-zinc-800 dark:bg-zinc-950">
+                            <span className="text-blue-600">[x]</span>
+                            <select
+                              value={String(readNodeConfig(selectedNode).modelAgentId ?? testAgentId)}
+                              onChange={(event) => patchConfig('modelAgentId', event.target.value)}
+                              className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+                            >
+                              <option value="">选择智能体模型</option>
+                              {agents.map((agent) => (
+                                <option key={agent.id} value={agent.id}>
+                                  {agent.name} · CHAT
+                                </option>
+                              ))}
+                            </select>
+                            <span className="text-zinc-400">≡</span>
+                          </div>
+                        </section>
+
+                        <section>
+                          <div className="mb-2 text-xs font-medium">上下文</div>
+                          <select
+                            value={String(readNodeConfig(selectedNode).contextVariable ?? '')}
+                            onChange={(event) =>
+                              patchConfig('contextVariable', event.target.value)
+                            }
+                            className="w-full rounded-lg border border-zinc-200 px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                          >
+                            <option value="">设置变量值</option>
+                            {availableVariableGroups(selectedNode.id)
+                              .flatMap((group) => group.options)
+                              .map((option) => (
+                                <option key={option.ref} value={option.ref}>
+                                  {option.label} · {option.type}
+                                </option>
+                              ))}
+                          </select>
+                        </section>
+
+                        <section className="relative">
+                          <div className="mb-2 text-xs font-medium">提示词</div>
+                          <div className="space-y-2">
+                            {readLlmMessages(selectedNode).map((message, index) => (
+                              <div
+                                key={message.id}
+                                className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800"
+                              >
+                                <div className="mb-2 flex items-center gap-2">
+                                  <select
+                                    value={message.role}
+                                    onChange={(event) =>
+                                      patchLlmMessages(
+                                        readLlmMessages(selectedNode).map((item, i) =>
+                                          i === index
+                                            ? {
+                                                ...item,
+                                                role: event.target.value as LlmMessage['role'],
+                                              }
+                                            : item,
+                                        ),
+                                      )
+                                    }
+                                    className="rounded border border-zinc-200 px-1.5 py-0.5 text-[10px] uppercase dark:border-zinc-700 dark:bg-zinc-950"
+                                  >
+                                    <option value="system">SYSTEM</option>
+                                    <option value="user">USER</option>
+                                    <option value="assistant">ASSISTANT</option>
+                                  </select>
+                                  <label className="flex items-center gap-1 text-[10px] text-zinc-400">
+                                    <input
+                                      type="checkbox"
+                                      checked={message.jinja}
+                                      onChange={(event) =>
+                                        patchLlmMessages(
+                                          readLlmMessages(selectedNode).map((item, i) =>
+                                            i === index
+                                              ? { ...item, jinja: event.target.checked }
+                                              : item,
+                                          ),
+                                        )
+                                      }
+                                    />
+                                    Jinja
+                                  </label>
+                                  <button
+                                    type="button"
+                                    title="插入变量"
+                                    onClick={() => {
+                                      setMessagePickerIndex(index);
+                                      setVariableSearch('');
+                                    }}
+                                    className="text-[10px] text-blue-600"
+                                  >
+                                    + 插入变量
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => copyText(message.text)}
+                                    className="ml-auto text-[10px] text-zinc-400"
+                                  >
+                                    复制
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      patchLlmMessages(
+                                        readLlmMessages(selectedNode).filter((_, i) => i !== index),
+                                      )
+                                    }
+                                    className="text-[10px] text-red-500"
+                                  >
+                                    删除
+                                  </button>
+                                </div>
+                                <textarea
+                                  value={message.text}
+                                  onChange={(event) =>
+                                    patchLlmMessages(
+                                      readLlmMessages(selectedNode).map((item, i) =>
+                                        i === index ? { ...item, text: event.target.value } : item,
+                                      ),
+                                    )
+                                  }
+                                  rows={4}
+                                  placeholder="在这里写你的提示词，输入 / 插入变量、输入 / 插入内容块"
+                                  className="w-full rounded border border-zinc-200 bg-transparent px-2 py-1 text-[11px] outline-none dark:border-zinc-700"
+                                />
+                              </div>
+                            ))}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              patchLlmMessages([
+                                ...readLlmMessages(selectedNode),
+                                {
+                                  id: `msg_${Date.now().toString(36)}`,
+                                  role: 'user',
+                                  text: '',
+                                  jinja: true,
+                                },
+                              ])
+                            }
+                            className="mt-2 w-full rounded-lg border border-dashed border-zinc-300 px-2 py-1.5 text-[11px] text-zinc-400 dark:border-zinc-700"
+                          >
+                            + 添加消息
+                          </button>
+
+                          {messagePickerIndex !== null ? (
+                            <div className="absolute right-0 top-12 z-50 w-80 rounded-xl border border-zinc-200 bg-white p-2 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
+                              <input
+                                autoFocus
+                                value={variableSearch}
+                                onChange={(event) => setVariableSearch(event.target.value)}
+                                placeholder="搜索变量"
+                                className="mb-2 w-full rounded-lg border border-blue-500 px-3 py-2 text-xs outline-none ring-2 ring-blue-100 dark:bg-zinc-950"
+                              />
+                              <div className="max-h-80 overflow-y-auto">
+                                {availableVariableGroups(selectedNode.id).map((group) => {
+                                  const options = group.options.filter((option) =>
+                                    `${option.label} ${option.ref} ${option.type}`
+                                      .toLowerCase()
+                                      .includes(variableSearch.toLowerCase()),
+                                  );
+                                  if (options.length === 0) return null;
+                                  return (
+                                    <div key={group.title} className="mb-2">
+                                      <div className="px-2 py-1 text-[10px] uppercase tracking-wide text-zinc-400">
+                                        {group.title}
+                                      </div>
+                                      {options.map((option) => (
+                                        <button
+                                          key={option.ref}
+                                          type="button"
+                                          onClick={() => {
+                                            patchLlmMessages(
+                                              readLlmMessages(selectedNode).map((item, i) =>
+                                                i === messagePickerIndex
+                                                  ? {
+                                                      ...item,
+                                                      text: `${item.text}{{${option.ref}}}`,
+                                                    }
+                                                  : item,
+                                              ),
+                                            );
+                                            setMessagePickerIndex(null);
+                                          }}
+                                          className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                                        >
+                                          <span className="text-blue-600">x</span>
+                                          <span>{group.title}</span>
+                                          <span className="font-mono text-blue-600">
+                                            [{option.label}]
+                                          </span>
+                                          <span className="ml-auto text-[10px] text-zinc-400">
+                                            {option.type}
+                                          </span>
+                                        </button>
+                                      ))}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          ) : null}
+                        </section>
+
+                        <section className="space-y-2">
+                          {[
+                            ['vision', '视觉'],
+                            ['reasoningEnabled', '启用推理标签'],
+                            ['structuredOutput', '结构化输出'],
+                          ].map(([key, label]) => (
+                            <label key={key} className="flex items-center justify-between text-xs">
+                              {label}
+                              <input
+                                type="checkbox"
+                                checked={Boolean(readNodeConfig(selectedNode)[key])}
+                                onChange={(event) => patchConfig(key, event.target.checked)}
+                                className="h-4 w-4 accent-blue-600"
+                              />
+                            </label>
+                          ))}
+                        </section>
+
+                        <section>
+                          <div className="mb-2 flex items-center justify-between text-xs font-medium">
+                            <span>输出变量</span>
+                            <label className="flex items-center gap-1 text-[11px] font-normal text-zinc-400">
+                              结构化输出
+                              <input
+                                type="checkbox"
+                                checked={Boolean(readNodeConfig(selectedNode).structuredOutput)}
+                                onChange={(event) =>
+                                  patchConfig('structuredOutput', event.target.checked)
+                                }
+                                className="h-3 w-3 accent-blue-600"
+                              />
+                            </label>
+                          </div>
+                          <div className="space-y-1">
+                            {WORKFLOW_NODE_REGISTRY.llm.outputs.map((output) => (
+                              <div key={output.key} className="text-xs">
+                                <div className="font-mono">{output.key}</div>
+                                <div className="text-[10px] text-zinc-400">
+                                  {output.label} · {output.type}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </section>
+
+                        <section>
+                          <div className="mb-2 text-xs font-medium">失败时重试</div>
+                          {(() => {
+                            const retry = (readNodeConfig(selectedNode).retry ?? {}) as {
+                              enabled?: boolean;
+                              maxAttempts?: number;
+                              delayMs?: number;
+                            };
+                            return (
+                              <div className="space-y-2 rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+                                <label className="flex items-center justify-between text-xs">
+                                  启用重试
+                                  <input
+                                    type="checkbox"
+                                    checked={retry.enabled ?? true}
+                                    onChange={(event) =>
+                                      patchConfig('retry', {
+                                        ...retry,
+                                        enabled: event.target.checked,
+                                      })
+                                    }
+                                    className="h-4 w-4 accent-blue-600"
+                                  />
+                                </label>
+                                <label className="block text-xs">
+                                  最大重试次数：{retry.maxAttempts ?? 3}
+                                  <input
+                                    type="range"
+                                    min={1}
+                                    max={5}
+                                    value={retry.maxAttempts ?? 3}
+                                    onChange={(event) =>
+                                      patchConfig('retry', {
+                                        ...retry,
+                                        maxAttempts: Number(event.target.value),
+                                      })
+                                    }
+                                    className="mt-1 w-full accent-blue-600"
+                                  />
+                                </label>
+                                <label className="block text-xs">
+                                  重试间隔：{retry.delayMs ?? 1000} 毫秒
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={5000}
+                                    step={100}
+                                    value={retry.delayMs ?? 1000}
+                                    onChange={(event) =>
+                                      patchConfig('retry', {
+                                        ...retry,
+                                        delayMs: Number(event.target.value),
+                                      })
+                                    }
+                                    className="mt-1 w-full accent-blue-600"
+                                  />
+                                </label>
+                              </div>
+                            );
+                          })()}
+                        </section>
+
+                        <section>
+                          <div className="mb-2 text-xs font-medium">异常处理</div>
+                          <select
+                            value={String(readNodeConfig(selectedNode).errorStrategy ?? 'none')}
+                            onChange={(event) =>
+                              patchConfig('errorStrategy', event.target.value)
+                            }
+                            className="w-full rounded-lg border border-zinc-200 px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                          >
+                            <option value="none">无</option>
+                            <option value="fail-branch">走 fail 分支</option>
+                            <option value="default-value">使用默认值</option>
+                          </select>
+                        </section>
+                      </div>
+                    ) : null}
+
+                    {selectedNode.data.nodeType !== 'start' &&
+                    selectedNode.data.nodeType !== 'llm' &&
+                    WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].fields.length > 0 ? (
                       <section>
                         <div className="mb-2 text-xs font-medium">设置</div>
                         <div className="space-y-2 rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
@@ -1698,7 +2068,10 @@ export function WorkflowEditor({
                       </section>
                     ) : null}
 
-                    {selectedNode.data.nodeType !== 'start' && selectedNode.data.nodeType !== 'end' && selectedNode.data.nodeType !== 'loop_end' ? (
+                    {selectedNode.data.nodeType !== 'start' &&
+                    selectedNode.data.nodeType !== 'llm' &&
+                    selectedNode.data.nodeType !== 'end' &&
+                    selectedNode.data.nodeType !== 'loop_end' ? (
                       <section>
                         <div className="mb-2 text-xs font-medium">错误处理</div>
                         <div className="rounded-lg border border-zinc-200 p-3 text-xs dark:border-zinc-800">

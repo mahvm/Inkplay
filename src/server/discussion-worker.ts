@@ -1624,7 +1624,11 @@ function buildAgentGraph(deps: AgentGraphDeps) {
 
   const thinkNode = async (
     state: AgentState,
-    options?: { tools?: ChatToolDefinition[]; toolChoice?: 'auto' | 'none' | 'required' },
+    options?: {
+      tools?: ChatToolDefinition[];
+      toolChoice?: 'auto' | 'none' | 'required';
+      disableThinking?: boolean;
+    },
   ): Promise<Partial<AgentState>> => {
     if (slot.status !== 'running' || controller.signal.aborted) return { phase: 'end' };
     if (state.step >= maxRounds) {
@@ -1651,7 +1655,7 @@ function buildAgentGraph(deps: AgentGraphDeps) {
         settings: job.settings,
         messages: callTurns,
         signal: controller.signal,
-        disableThinking: job.disableThinking,
+        disableThinking: options?.disableThinking ?? job.disableThinking,
         tools: options?.tools ?? tools,
         toolChoice: options?.toolChoice ?? 'auto',
         context: {
@@ -2478,16 +2482,34 @@ function buildAgentGraph(deps: AgentGraphDeps) {
     },
     llm: async (node, state) => {
       const inputs = nodeInputs(node, state);
-      const prompt = String(inputs.prompt ?? interpolateTemplate(String(node.config?.prompt ?? ''), state));
-      const turns = prompt
-        ? [...state.turns, { role: 'system', content: prompt } as (typeof state.turns)[number]]
-        : state.turns;
+      const prompt = String(
+        inputs.prompt ?? interpolateTemplate(String(node.config?.prompt ?? ''), state),
+      );
+      const configured = Array.isArray(node.config?.messages)
+        ? (node.config?.messages as {
+            role: 'system' | 'user' | 'assistant';
+            text: string;
+            jinja?: boolean;
+          }[])
+        : [
+            { role: 'system' as const, text: prompt, jinja: true },
+            { role: 'user' as const, text: '{{state.question}}', jinja: true },
+          ];
+      const extraTurns = configured
+        .filter((message) => message.text.trim())
+        .map((message) => ({
+          role: message.role,
+          content: interpolateTemplate(message.text, state),
+        })) as (typeof state.turns)[number][];
+      const turns = [...state.turns, ...extraTurns];
       const toolChoice = String(node.config?.toolChoice ?? 'auto') as 'auto' | 'none' | 'required';
       const patch = await thinkNode(
         { ...state, turns },
         {
           toolChoice,
           tools: toolChoice === 'none' ? [] : tools,
+          disableThinking:
+            node.config?.reasoningEnabled === false ? true : job.disableThinking,
         },
       );
       const phase = patch.phase === 'act' ? ('act' as const) : ('next' as const);
@@ -2498,6 +2520,8 @@ function buildAgentGraph(deps: AgentGraphDeps) {
           ...state.workflowVars,
           [node.id]: {
             text: patch.finalText ?? '',
+            reasoning_content: '',
+            usage: {},
             toolCalls: patch.pendingToolCalls?.length ?? 0,
           },
         },
@@ -2736,8 +2760,13 @@ function buildAgentGraph(deps: AgentGraphDeps) {
       try {
         const stepCount = Number(state.workflowVars?.__workflow_steps ?? 0) + 1;
         if (stepCount > 200) throw new Error('工作流执行步数超过安全上限（200）');
-        const retry = (node.config?.retry ?? {}) as Partial<WorkflowRetryConfig>;
-        const maxAttempts = Math.max(1, Math.min(5, Number(retry.maxAttempts ?? 1)));
+        const retry = (node.config?.retry ?? {}) as Partial<WorkflowRetryConfig> & {
+          enabled?: boolean;
+        };
+        const maxAttempts =
+          retry.enabled === false
+            ? 1
+            : Math.max(1, Math.min(5, Number(retry.maxAttempts ?? 1)));
         const delayMs = Math.max(0, Math.min(5000, Number(retry.delayMs ?? 0)));
         const strategy = String(node.config?.errorStrategy ?? 'none') as WorkflowErrorStrategy;
         const inputState: AgentState = {

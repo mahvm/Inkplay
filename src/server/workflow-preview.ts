@@ -131,18 +131,32 @@ export async function runWorkflowPreview(input: {
         output = { ...(variables.state as Record<string, unknown>) };
         break;
       case 'llm': {
-        const prompt = String(inputs.prompt ?? interpolate(String(node.config?.prompt ?? ''), variables));
-        const question = String(
-          inputs.question ?? (variables.state as Record<string, unknown>).question ?? '',
+        const prompt = String(
+          inputs.prompt ?? interpolate(String(node.config?.prompt ?? ''), variables),
         );
-        const messages: ChatTurn[] = [
-          { role: 'system', content: prompt || '请直接回答问题。' },
-          { role: 'user', content: question },
-        ];
+        const configured = Array.isArray(node.config?.messages)
+          ? (node.config?.messages as {
+              role: 'system' | 'user' | 'assistant';
+              text: string;
+              jinja?: boolean;
+            }[])
+          : [
+              { role: 'system' as const, text: prompt, jinja: true },
+              { role: 'user' as const, text: '{{state.question}}', jinja: true },
+            ];
+        const messages: ChatTurn[] = configured
+          .filter((message) => message.text.trim())
+          .map((message) => ({
+            role: message.role,
+            content: interpolate(message.text, variables),
+          }));
+        if (messages.length === 0) {
+          messages.push({ role: 'user', content: '请直接回答问题。' });
+        }
         const result = await streamChat({
           settings: agentSettings(agent),
           messages,
-          disableThinking: !agent.thinking,
+          disableThinking: !agent.thinking || node.config?.reasoningEnabled === false,
           toolChoice: 'none',
           recordCalls: false,
         });
@@ -153,7 +167,11 @@ export async function runWorkflowPreview(input: {
         stepTokens = promptTokens + completionTokens;
         stepReasoning = result.reasoning ?? '';
         reasoning += stepReasoning;
-        output = { text: result.text, reasoning: stepReasoning };
+        output = {
+          text: result.text,
+          reasoning_content: stepReasoning,
+          usage: result.usage,
+        };
         variables[node.id] = output;
         break;
       }
@@ -275,8 +293,13 @@ export async function runWorkflowPreview(input: {
       }
     };
 
-    const retry = (node.config?.retry ?? {}) as Partial<WorkflowRetryConfig>;
-    const maxAttempts = Math.max(1, Math.min(5, Number(retry.maxAttempts ?? 1)));
+    const retry = (node.config?.retry ?? {}) as Partial<WorkflowRetryConfig> & {
+      enabled?: boolean;
+    };
+    const maxAttempts =
+      retry.enabled === false
+        ? 1
+        : Math.max(1, Math.min(5, Number(retry.maxAttempts ?? 1)));
     const delayMs = Math.max(0, Math.min(5000, Number(retry.delayMs ?? 0)));
     const strategy = String(node.config?.errorStrategy ?? 'none') as WorkflowErrorStrategy;
     let lastError: unknown;
