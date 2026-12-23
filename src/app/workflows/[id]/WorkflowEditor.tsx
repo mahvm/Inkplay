@@ -1824,60 +1824,67 @@ export function WorkflowEditor({
                                 className="relative rounded-lg border border-zinc-200 p-3 dark:border-zinc-800"
                               >
                                 <div className="mb-2 flex items-center gap-2">
-                                  <select
-                                    value={message.role}
-                                    onChange={(event) =>
-                                      patchLlmMessages(
-                                        readLlmMessages(selectedNode).map((item, i) =>
-                                          i === index
-                                            ? {
-                                                ...item,
-                                                role: event.target.value as LlmMessage['role'],
-                                              }
-                                            : item,
-                                        ),
-                                      )
-                                    }
-                                    className="rounded border border-zinc-200 px-1.5 py-0.5 text-[10px] uppercase dark:border-zinc-700 dark:bg-zinc-950"
-                                  >
-                                    <option value="system">SYSTEM</option>
-                                    <option value="user">USER</option>
-                                    <option value="assistant">ASSISTANT</option>
-                                  </select>
-                                  <label className="flex items-center gap-1 text-[10px] text-zinc-400">
-                                    <input
-                                      type="checkbox"
-                                      checked={message.jinja}
+                                  {message.role === 'system' ? (
+                                    <span className="text-xs font-semibold uppercase text-zinc-500">
+                                      SYSTEM
+                                    </span>
+                                  ) : (
+                                    <select
+                                      value={message.role}
                                       onChange={(event) =>
                                         patchLlmMessages(
                                           readLlmMessages(selectedNode).map((item, i) =>
                                             i === index
-                                              ? { ...item, jinja: event.target.checked }
+                                              ? {
+                                                  ...item,
+                                                  role: event.target.value as LlmMessage['role'],
+                                                }
                                               : item,
                                           ),
                                         )
                                       }
+                                      className="bg-transparent text-xs font-semibold uppercase text-zinc-500 outline-none"
+                                    >
+                                      <option value="user">USER</option>
+                                      <option value="assistant">ASSISTANT</option>
+                                      <option value="system">SYSTEM</option>
+                                    </select>
+                                  )}
+                                  <InfoTip text="启用 Jinja2 模板语法，可用 if / for 等控制结构" />
+                                  <div className="ml-auto flex items-center gap-1">
+                                    <Switch
+                                      checked={message.jinja}
+                                      onChange={(next) =>
+                                        patchLlmMessages(
+                                          readLlmMessages(selectedNode).map((item, i) =>
+                                            i === index ? { ...item, jinja: next } : item,
+                                          ),
+                                        )
+                                      }
                                     />
-                                    Jinja
-                                  </label>
-                                  <button
-                                    type="button"
-                                    onClick={() => copyText(message.text)}
-                                    className="ml-auto text-[10px] text-zinc-400"
-                                  >
-                                    复制
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      patchLlmMessages(
-                                        readLlmMessages(selectedNode).filter((_, i) => i !== index),
-                                      )
-                                    }
-                                    className="text-[10px] text-red-500"
-                                  >
-                                    删除
-                                  </button>
+                                    <button
+                                      type="button"
+                                      title="复制"
+                                      onClick={() => copyText(message.text)}
+                                      className="text-[11px] text-zinc-400 hover:text-zinc-600"
+                                    >
+                                      ⧉
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="删除"
+                                      onClick={() =>
+                                        patchLlmMessages(
+                                          readLlmMessages(selectedNode).filter(
+                                            (_, i) => i !== index,
+                                          ),
+                                        )
+                                      }
+                                      className="text-[11px] text-zinc-400 hover:text-red-500"
+                                    >
+                                      ×
+                                    </button>
+                                  </div>
                                 </div>
                                 <PromptEditor
                                   value={message.text}
