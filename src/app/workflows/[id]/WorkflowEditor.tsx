@@ -129,7 +129,7 @@ function InfoTip({ text }: { text: string }) {
   return (
     <span
       title={text}
-      className="cursor-help text-[11px] text-zinc-300 dark:text-zinc-600"
+      className="cursor-help text-[11px] text-zinc-400 dark:text-zinc-500"
     >
       ⓘ
     </span>
@@ -1503,15 +1503,27 @@ export function WorkflowEditor({
         <section
           className={
             nodePanelOpen
-              ? 'pointer-events-auto fixed right-4 top-4 z-40 flex max-h-[calc(100vh-2rem)] w-[560px] flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-700 dark:bg-zinc-900'
+              ? 'pointer-events-auto fixed right-4 top-4 z-40 flex max-h-[calc(100vh-2rem)] w-[412px] flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-700 dark:bg-zinc-900'
               : 'hidden'
           }
         >
           {selectedNode ? (
             <>
               <div className="flex items-start gap-3 border-b border-zinc-200 p-4 dark:border-zinc-800">
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-sm font-semibold text-white">
-                  {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].label.slice(0, 1)}
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white">
+                  {selectedNode.data.nodeType === 'llm' ? (
+                    <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+                      <circle cx="10" cy="10" r="7" stroke="currentColor" strokeWidth="1.4" />
+                      <circle cx="10" cy="6.5" r="1.3" fill="currentColor" />
+                      <circle cx="6.8" cy="12.2" r="1.3" fill="currentColor" />
+                      <circle cx="13.2" cy="12.2" r="1.3" fill="currentColor" />
+                      <path d="M10 7.8L7.6 11M10 7.8L12.4 11" stroke="currentColor" strokeWidth="1.2" />
+                    </svg>
+                  ) : (
+                    <span className="text-sm font-semibold">
+                      {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].label.slice(0, 1)}
+                    </span>
+                  )}
                 </div>
                 <div className="min-w-0 flex-1">
                   <input
@@ -2454,36 +2466,7 @@ export function WorkflowEditor({
                       ) : null}
                     </section>
 
-                    {selectedNode.data.nodeType !== 'start' ? (
-                    <details className="rounded-lg border border-zinc-200 p-3 text-xs dark:border-zinc-800">
-                      <summary className="cursor-pointer text-zinc-400">高级</summary>
-                      <div className="mt-2 space-y-2">
-                        <div className="text-[11px] text-zinc-400">可引用变量</div>
-                        <div className="flex flex-wrap gap-1">
-                          {upstreamVariables(selectedNode.id).map((variable) => (
-                            <button
-                              key={variable.ref}
-                              type="button"
-                              title={variable.label}
-                              onClick={() => copyText(`{{${variable.ref}}}`)}
-                              className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300"
-                            >
-                              {variable.ref}
-                            </button>
-                          ))}
-                        </div>
-                        <label className="block">
-                          原始配置 JSON
-                          <textarea
-                            value={selectedNode.data.configJson}
-                            onChange={(event) => patchNode({ configJson: event.target.value })}
-                            className="mt-1 w-full rounded border border-zinc-200 px-2 py-1 font-mono text-[10px] dark:border-zinc-700 dark:bg-zinc-950"
-                            rows={4}
-                          />
-                        </label>
-                      </div>
-                    </details>
-                    ) : null}
+
                   </div>
                 ) : (
                   <div className="space-y-3">
