@@ -2,7 +2,14 @@
 
 import '@xyflow/react/dist/style.css';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import {
@@ -229,7 +236,12 @@ export function WorkflowEditor({
   const [nodeMoreOpen, setNodeMoreOpen] = useState(false);
   const [outputPickerIndex, setOutputPickerIndex] = useState<number | null>(null);
   const [variableSearch, setVariableSearch] = useState('');
-  const [messagePickerIndex, setMessagePickerIndex] = useState<number | null>(null);
+  const [promptTrigger, setPromptTrigger] = useState<{
+    messageIndex: number;
+    start: number;
+    query: string;
+    active: number;
+  } | null>(null);
   const [variableModalOpen, setVariableModalOpen] = useState(false);
   const [variableDraftIndex, setVariableDraftIndex] = useState<number | null>(null);
   const [variableDraft, setVariableDraft] = useState<StartInputField>({
@@ -557,6 +569,82 @@ export function WorkflowEditor({
 
   function patchLlmMessages(messages: LlmMessage[]) {
     patchConfig('messages', messages);
+  }
+
+  function promptVariableOptions(nodeId: string, query: string) {
+    const keyword = query.toLowerCase();
+    return availableVariableGroups(nodeId)
+      .flatMap((group) =>
+        group.options.map((option) => ({ ...option, group: group.title })),
+      )
+      .filter((option) =>
+        `${option.group} ${option.label} ${option.ref} ${option.type}`
+          .toLowerCase()
+          .includes(keyword),
+      );
+  }
+
+  function handlePromptChange(index: number, text: string, cursor: number) {
+    if (!selectedNode) return;
+    patchLlmMessages(
+      readLlmMessages(selectedNode).map((item, i) =>
+        i === index ? { ...item, text } : item,
+      ),
+    );
+    const start = text.lastIndexOf('{', Math.max(0, cursor - 1));
+    const query = start >= 0 ? text.slice(start + 1, cursor) : '';
+    if (start >= 0 && !query.includes('}') && !query.includes('\n')) {
+      setPromptTrigger({ messageIndex: index, start, query, active: 0 });
+    } else {
+      setPromptTrigger(null);
+    }
+  }
+
+  function insertPromptVariable(ref: string) {
+    if (!selectedNode || !promptTrigger) return;
+    const { messageIndex, start, query } = promptTrigger;
+    const end = start + 1 + query.length;
+    patchLlmMessages(
+      readLlmMessages(selectedNode).map((item, i) => {
+        if (i !== messageIndex) return item;
+        return {
+          ...item,
+          text: `${item.text.slice(0, start)}{{${ref}}}${item.text.slice(end)}`,
+        };
+      }),
+    );
+    setPromptTrigger(null);
+  }
+
+  function handlePromptKeyDown(
+    index: number,
+    event: ReactKeyboardEvent<HTMLTextAreaElement>,
+  ) {
+    if (!selectedNode || !promptTrigger || promptTrigger.messageIndex !== index) return;
+    const options = promptVariableOptions(selectedNode.id, promptTrigger.query);
+    if (options.length === 0) {
+      if (event.key === 'Escape') setPromptTrigger(null);
+      return;
+    }
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      setPromptTrigger((current) =>
+        current ? { ...current, active: (current.active + 1) % options.length } : null,
+      );
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      setPromptTrigger((current) =>
+        current
+          ? { ...current, active: (current.active - 1 + options.length) % options.length }
+          : null,
+      );
+    } else if (event.key === 'Enter' || event.key === 'Tab') {
+      event.preventDefault();
+      insertPromptVariable(options[promptTrigger.active % options.length].ref);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      setPromptTrigger(null);
+    }
   }
 
   function openVariableModal(index?: number) {
@@ -1727,7 +1815,7 @@ export function WorkflowEditor({
                             {readLlmMessages(selectedNode).map((message, index) => (
                               <div
                                 key={message.id}
-                                className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800"
+                                className="relative rounded-lg border border-zinc-200 p-3 dark:border-zinc-800"
                               >
                                 <div className="mb-2 flex items-center gap-2">
                                   <select
@@ -1768,17 +1856,6 @@ export function WorkflowEditor({
                                   </label>
                                   <button
                                     type="button"
-                                    title="插入变量"
-                                    onClick={() => {
-                                      setMessagePickerIndex(index);
-                                      setVariableSearch('');
-                                    }}
-                                    className="text-[10px] text-blue-600"
-                                  >
-                                    + 插入变量
-                                  </button>
-                                  <button
-                                    type="button"
                                     onClick={() => copyText(message.text)}
                                     className="ml-auto text-[10px] text-zinc-400"
                                   >
@@ -1799,16 +1876,60 @@ export function WorkflowEditor({
                                 <textarea
                                   value={message.text}
                                   onChange={(event) =>
-                                    patchLlmMessages(
-                                      readLlmMessages(selectedNode).map((item, i) =>
-                                        i === index ? { ...item, text: event.target.value } : item,
-                                      ),
+                                    handlePromptChange(
+                                      index,
+                                      event.target.value,
+                                      event.target.selectionStart ?? event.target.value.length,
                                     )
                                   }
+                                  onKeyDown={(event) => handlePromptKeyDown(index, event)}
                                   rows={4}
-                                  placeholder="在这里写你的提示词，输入 / 插入变量、输入 / 插入内容块"
+                                  placeholder="在这里写你的提示词，输入 { 插入变量"
                                   className="w-full rounded border border-zinc-200 bg-transparent px-2 py-1 text-[11px] outline-none dark:border-zinc-700"
                                 />
+                                {promptTrigger?.messageIndex === index &&
+                                  promptVariableOptions(
+                                    selectedNode.id,
+                                    promptTrigger.query,
+                                  ).length > 0 ? (
+                                    <div className="absolute left-2 right-2 top-full z-50 mt-1 rounded-xl border border-zinc-200 bg-white p-1 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
+                                      <div className="max-h-56 overflow-y-auto">
+                                        {promptVariableOptions(
+                                          selectedNode.id,
+                                          promptTrigger.query,
+                                        ).map((option, optionIndex) => {
+                                          const active =
+                                            optionIndex ===
+                                            promptTrigger.active %
+                                              promptVariableOptions(
+                                                selectedNode.id,
+                                                promptTrigger.query,
+                                              ).length;
+                                          return (
+                                            <button
+                                              key={option.ref}
+                                              type="button"
+                                              onClick={() => insertPromptVariable(option.ref)}
+                                              className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs ${
+                                                active
+                                                  ? 'bg-blue-50 dark:bg-blue-950/40'
+                                                  : 'hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                                              }`}
+                                            >
+                                              <span className="text-blue-600">x</span>
+                                              <span>{option.group}</span>
+                                              <span className="font-mono text-blue-600">
+                                                [{option.label}]
+                                              </span>
+                                              <span className="ml-auto text-[10px] text-zinc-400">
+                                                {option.type}
+                                              </span>
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  ) : null}
                               </div>
                             ))}
                           </div>
@@ -1830,63 +1951,6 @@ export function WorkflowEditor({
                             + 添加消息
                           </button>
 
-                          {messagePickerIndex !== null ? (
-                            <div className="absolute right-0 top-12 z-50 w-80 rounded-xl border border-zinc-200 bg-white p-2 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
-                              <input
-                                autoFocus
-                                value={variableSearch}
-                                onChange={(event) => setVariableSearch(event.target.value)}
-                                placeholder="搜索变量"
-                                className="mb-2 w-full rounded-lg border border-blue-500 px-3 py-2 text-xs outline-none ring-2 ring-blue-100 dark:bg-zinc-950"
-                              />
-                              <div className="max-h-80 overflow-y-auto">
-                                {availableVariableGroups(selectedNode.id).map((group) => {
-                                  const options = group.options.filter((option) =>
-                                    `${option.label} ${option.ref} ${option.type}`
-                                      .toLowerCase()
-                                      .includes(variableSearch.toLowerCase()),
-                                  );
-                                  if (options.length === 0) return null;
-                                  return (
-                                    <div key={group.title} className="mb-2">
-                                      <div className="px-2 py-1 text-[10px] uppercase tracking-wide text-zinc-400">
-                                        {group.title}
-                                      </div>
-                                      {options.map((option) => (
-                                        <button
-                                          key={option.ref}
-                                          type="button"
-                                          onClick={() => {
-                                            patchLlmMessages(
-                                              readLlmMessages(selectedNode).map((item, i) =>
-                                                i === messagePickerIndex
-                                                  ? {
-                                                      ...item,
-                                                      text: `${item.text}{{${option.ref}}}`,
-                                                    }
-                                                  : item,
-                                              ),
-                                            );
-                                            setMessagePickerIndex(null);
-                                          }}
-                                          className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                                        >
-                                          <span className="text-blue-600">x</span>
-                                          <span>{group.title}</span>
-                                          <span className="font-mono text-blue-600">
-                                            [{option.label}]
-                                          </span>
-                                          <span className="ml-auto text-[10px] text-zinc-400">
-                                            {option.type}
-                                          </span>
-                                        </button>
-                                      ))}
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          ) : null}
                         </section>
 
                         <section className="space-y-2">
