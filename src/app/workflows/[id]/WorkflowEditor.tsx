@@ -241,6 +241,7 @@ export function WorkflowEditor({
     start: number;
     query: string;
     active: number;
+    anchor: { left: number; top: number };
   } | null>(null);
   const [variableModalOpen, setVariableModalOpen] = useState(false);
   const [variableDraftIndex, setVariableDraftIndex] = useState<number | null>(null);
@@ -300,6 +301,7 @@ export function WorkflowEditor({
     nodeId?: string;
   } | null>(null);
   const firstRender = useRef(true);
+  const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const selectedNode = nodes.find((node) => node.id === selectedId) ?? null;
   const selectedRunNode = runs[0]?.nodes.find((node) => node.nodeId === selectedId) ?? null;
@@ -584,8 +586,63 @@ export function WorkflowEditor({
       );
   }
 
-  function handlePromptChange(index: number, text: string, cursor: number) {
+  function measureTextareaCaret(target: HTMLTextAreaElement, position: number) {
+    const style = window.getComputedStyle(target);
+    const mirror = document.createElement('div');
+    const properties = [
+      'boxSizing',
+      'width',
+      'fontFamily',
+      'fontSize',
+      'fontWeight',
+      'fontStyle',
+      'lineHeight',
+      'letterSpacing',
+      'paddingTop',
+      'paddingRight',
+      'paddingBottom',
+      'paddingLeft',
+      'borderTopWidth',
+      'borderRightWidth',
+      'borderBottomWidth',
+      'borderLeftWidth',
+      'tabSize',
+    ] as const;
+    for (const property of properties) {
+      mirror.style[property] = style[property];
+    }
+    mirror.style.position = 'fixed';
+    mirror.style.left = '-9999px';
+    mirror.style.top = '0';
+    mirror.style.visibility = 'hidden';
+    mirror.style.whiteSpace = 'pre-wrap';
+    mirror.style.overflowWrap = 'break-word';
+    mirror.style.height = 'auto';
+    mirror.appendChild(document.createTextNode(target.value.slice(0, position)));
+    const marker = document.createElement('span');
+    marker.textContent = '\u200b';
+    mirror.appendChild(marker);
+    document.body.appendChild(mirror);
+    const left = marker.offsetLeft - target.scrollLeft;
+    const top = marker.offsetTop - target.scrollTop;
+    const lineHeight = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.4;
+    document.body.removeChild(mirror);
+    const rect = target.getBoundingClientRect();
+    return { left: rect.left + left, top: rect.top + top + lineHeight + 6 };
+  }
+
+  function updatePromptAnchor(target: HTMLTextAreaElement) {
+    setPromptTrigger((current) =>
+      current
+        ? { ...current, anchor: measureTextareaCaret(target, current.start) }
+        : null,
+    );
+  }
+
+  function handlePromptChange(index: number, target: HTMLTextAreaElement) {
     if (!selectedNode) return;
+    const text = target.value;
+    const cursor = target.selectionStart ?? text.length;
     patchLlmMessages(
       readLlmMessages(selectedNode).map((item, i) =>
         i === index ? { ...item, text } : item,
@@ -594,7 +651,13 @@ export function WorkflowEditor({
     const start = text.lastIndexOf('{', Math.max(0, cursor - 1));
     const query = start >= 0 ? text.slice(start + 1, cursor) : '';
     if (start >= 0 && !query.includes('}') && !query.includes('\n')) {
-      setPromptTrigger({ messageIndex: index, start, query, active: 0 });
+      setPromptTrigger({
+        messageIndex: index,
+        start,
+        query,
+        active: 0,
+        anchor: measureTextareaCaret(target, start),
+      });
     } else {
       setPromptTrigger(null);
     }
@@ -629,14 +692,14 @@ export function WorkflowEditor({
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       setPromptTrigger((current) =>
-        current ? { ...current, active: (current.active + 1) % options.length } : null,
+        current
+          ? { ...current, active: Math.min(current.active + 1, options.length - 1) }
+          : null,
       );
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
       setPromptTrigger((current) =>
-        current
-          ? { ...current, active: (current.active - 1 + options.length) % options.length }
-          : null,
+        current ? { ...current, active: Math.max(current.active - 1, 0) } : null,
       );
     } else if (event.key === 'Enter' || event.key === 'Tab') {
       event.preventDefault();
@@ -1665,7 +1728,12 @@ export function WorkflowEditor({
                 </button>
               </div>
 
-              <div className="min-h-0 flex-1 overflow-y-auto p-4">
+              <div
+                className="min-h-0 flex-1 overflow-y-auto p-4"
+                onScroll={() => {
+                  if (promptTextareaRef.current) updatePromptAnchor(promptTextareaRef.current);
+                }}
+              >
                 {nodePanelTab === 'settings' ? (
                   <div className="space-y-4">
                     {selectedNode.data.nodeType === 'start' ? (
@@ -1874,62 +1942,21 @@ export function WorkflowEditor({
                                   </button>
                                 </div>
                                 <textarea
+                                  ref={
+                                    index === (promptTrigger?.messageIndex ?? 0)
+                                      ? promptTextareaRef
+                                      : undefined
+                                  }
                                   value={message.text}
                                   onChange={(event) =>
-                                    handlePromptChange(
-                                      index,
-                                      event.target.value,
-                                      event.target.selectionStart ?? event.target.value.length,
-                                    )
+                                    handlePromptChange(index, event.currentTarget)
                                   }
                                   onKeyDown={(event) => handlePromptKeyDown(index, event)}
+                                  onScroll={(event) => updatePromptAnchor(event.currentTarget)}
                                   rows={4}
                                   placeholder="在这里写你的提示词，输入 { 插入变量"
                                   className="w-full rounded border border-zinc-200 bg-transparent px-2 py-1 text-[11px] outline-none dark:border-zinc-700"
                                 />
-                                {promptTrigger?.messageIndex === index &&
-                                  promptVariableOptions(
-                                    selectedNode.id,
-                                    promptTrigger.query,
-                                  ).length > 0 ? (
-                                    <div className="absolute left-2 right-2 top-full z-50 mt-1 rounded-xl border border-zinc-200 bg-white p-1 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
-                                      <div className="max-h-56 overflow-y-auto">
-                                        {promptVariableOptions(
-                                          selectedNode.id,
-                                          promptTrigger.query,
-                                        ).map((option, optionIndex) => {
-                                          const active =
-                                            optionIndex ===
-                                            promptTrigger.active %
-                                              promptVariableOptions(
-                                                selectedNode.id,
-                                                promptTrigger.query,
-                                              ).length;
-                                          return (
-                                            <button
-                                              key={option.ref}
-                                              type="button"
-                                              onClick={() => insertPromptVariable(option.ref)}
-                                              className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs ${
-                                                active
-                                                  ? 'bg-blue-50 dark:bg-blue-950/40'
-                                                  : 'hover:bg-zinc-100 dark:hover:bg-zinc-800'
-                                              }`}
-                                            >
-                                              <span className="text-blue-600">x</span>
-                                              <span>{option.group}</span>
-                                              <span className="font-mono text-blue-600">
-                                                [{option.label}]
-                                              </span>
-                                              <span className="ml-auto text-[10px] text-zinc-400">
-                                                {option.type}
-                                              </span>
-                                            </button>
-                                          );
-                                        })}
-                                      </div>
-                                    </div>
-                                  ) : null}
                               </div>
                             ))}
                           </div>
@@ -1951,6 +1978,60 @@ export function WorkflowEditor({
                             + 添加消息
                           </button>
 
+                          {promptTrigger
+                            ? (() => {
+                                const options = promptVariableOptions(
+                                  selectedNode.id,
+                                  promptTrigger.query,
+                                );
+                                if (options.length === 0) return null;
+                                const viewportWidth =
+                                  typeof window !== 'undefined' ? window.innerWidth : 1200;
+                                const viewportHeight =
+                                  typeof window !== 'undefined' ? window.innerHeight : 800;
+                                const left = Math.max(
+                                  8,
+                                  Math.min(promptTrigger.anchor.left, viewportWidth - 348),
+                                );
+                                const top = Math.max(
+                                  8,
+                                  Math.min(promptTrigger.anchor.top, viewportHeight - 280),
+                                );
+                                return (
+                                  <div
+                                    className="fixed z-[70] w-[340px] rounded-xl border border-zinc-200 bg-white p-1 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900"
+                                    style={{ left, top }}
+                                  >
+                                    <div className="max-h-56 overflow-y-auto">
+                                      {options.map((option, optionIndex) => {
+                                        const active = optionIndex === promptTrigger.active;
+                                        return (
+                                          <button
+                                            key={option.ref}
+                                            type="button"
+                                            onClick={() => insertPromptVariable(option.ref)}
+                                            className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs ${
+                                              active
+                                                ? 'bg-blue-50 dark:bg-blue-950/40'
+                                                : 'hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                                            }`}
+                                          >
+                                            <span className="text-blue-600">x</span>
+                                            <span>{option.group}</span>
+                                            <span className="font-mono text-blue-600">
+                                              [{option.label}]
+                                            </span>
+                                            <span className="ml-auto text-[10px] text-zinc-400">
+                                              {option.type}
+                                            </span>
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                );
+                              })()
+                            : null}
                         </section>
 
                         <section className="space-y-2">
