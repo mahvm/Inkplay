@@ -16,6 +16,7 @@ import {
   interpolateWorkflowTemplate,
   parseWorkflowLiteral,
   readWorkflowPath,
+  renderWorkflowJinja,
   resolveInputBindings,
 } from './workflow-variables.ts';
 import { z } from 'zod';
@@ -2499,7 +2500,9 @@ function buildAgentGraph(deps: AgentGraphDeps) {
         .filter((message) => message.text.trim())
         .map((message) => ({
           role: message.role,
-          content: interpolateTemplate(message.text, state),
+          content: message.jinja
+            ? renderWorkflowJinja(message.text, { state, ...state.workflowVars })
+            : interpolateTemplate(message.text, state),
         })) as (typeof state.turns)[number][];
       const turns = [...state.turns, ...extraTurns];
       const toolChoice = String(node.config?.toolChoice ?? 'auto') as 'auto' | 'none' | 'required';

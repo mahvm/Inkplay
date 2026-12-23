@@ -1,3 +1,4 @@
+import nunjucks from 'nunjucks';
 import type { AgentWorkflowNode, WorkflowVarType } from './workflow-types.ts';
 
 export interface WorkflowInputBinding {
@@ -57,6 +58,30 @@ export function interpolateWorkflowTemplate(
           : readWorkflowPath(variables, path);
     return value === undefined || value === null ? '' : String(value);
   });
+}
+
+const jinjaEnv = new nunjucks.Environment(null, {
+  autoescape: false,
+  throwOnUndefined: false,
+  trimBlocks: false,
+  lstripBlocks: false,
+});
+
+export function renderWorkflowJinja(
+  text: string,
+  variables: Record<string, unknown>,
+): string {
+  const context = {
+    ...variables,
+    state: variables.state ?? {},
+    env: variables.env ?? {},
+    vars: variables,
+  };
+  try {
+    return jinjaEnv.renderString(String(text ?? ''), context);
+  } catch {
+    return interpolateWorkflowTemplate(text, variables);
+  }
 }
 
 export function resolveInputBindings(

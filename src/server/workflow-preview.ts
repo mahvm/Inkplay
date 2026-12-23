@@ -16,6 +16,7 @@ import {
   interpolateWorkflowTemplate,
   parseWorkflowLiteral,
   readWorkflowPath,
+  renderWorkflowJinja,
   resolveInputBindings,
 } from './workflow-variables.ts';
 
@@ -148,7 +149,9 @@ export async function runWorkflowPreview(input: {
           .filter((message) => message.text.trim())
           .map((message) => ({
             role: message.role,
-            content: interpolate(message.text, variables),
+            content: message.jinja
+              ? renderWorkflowJinja(message.text, variables)
+              : interpolate(message.text, variables),
           }));
         if (messages.length === 0) {
           messages.push({ role: 'user', content: '请直接回答问题。' });
