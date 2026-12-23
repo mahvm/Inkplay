@@ -99,6 +99,43 @@ type WorkflowRun = {
 
 const NODE_TYPES = Object.keys(WORKFLOW_NODE_REGISTRY) as AgentWorkflowNodeType[];
 
+function Switch({
+  checked,
+  onChange,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      onClick={() => onChange(!checked)}
+      className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
+        checked ? 'bg-blue-600' : 'bg-zinc-200 dark:bg-zinc-700'
+      }`}
+    >
+      <span
+        className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${
+          checked ? 'left-[18px]' : 'left-0.5'
+        }`}
+      />
+    </button>
+  );
+}
+
+function InfoTip({ text }: { text: string }) {
+  return (
+    <span
+      title={text}
+      className="cursor-help text-[11px] text-zinc-300 dark:text-zinc-600"
+    >
+      ⓘ
+    </span>
+  );
+}
+
 function WorkflowNodeCard({ data, selected }: NodeProps<WorkflowFlowNode>) {
   return (
     <div
@@ -1482,11 +1519,12 @@ export function WorkflowEditor({
                     onChange={(event) => patchNode({ label: event.target.value })}
                     className="w-full border-b border-transparent bg-transparent text-base font-medium outline-none focus:border-blue-500"
                   />
+                  <div className="mt-2 text-[11px] text-zinc-500">描述</div>
                   <input
                     value={selectedNode.data.description}
                     onChange={(event) => patchNode({ description: event.target.value })}
                     placeholder="添加描述..."
-                    className="mt-1 w-full border-b border-transparent bg-transparent text-xs text-zinc-400 outline-none focus:border-blue-500"
+                    className="mt-0.5 w-full border-b border-transparent bg-transparent text-xs text-zinc-400 outline-none focus:border-blue-500"
                   />
                 </div>
                 <div className="relative flex items-center gap-1">
@@ -1843,133 +1881,148 @@ export function WorkflowEditor({
                                 },
                               ])
                             }
-                            className="mt-2 w-full rounded-lg border border-dashed border-zinc-300 px-2 py-1.5 text-[11px] text-zinc-400 dark:border-zinc-700"
+                            className="mt-2 w-full rounded-lg bg-zinc-100 px-2 py-2 text-xs text-zinc-500 hover:bg-zinc-200 dark:bg-zinc-800 dark:hover:bg-zinc-700"
                           >
                             + 添加消息
                           </button>
-
                         </section>
 
-                        <section className="space-y-2">
-                          {[
-                            ['vision', '视觉'],
-                            ['reasoningEnabled', '启用推理标签'],
-                            ['structuredOutput', '结构化输出'],
-                          ].map(([key, label]) => (
-                            <label key={key} className="flex items-center justify-between text-xs">
-                              {label}
-                              <input
-                                type="checkbox"
-                                checked={Boolean(readNodeConfig(selectedNode)[key])}
-                                onChange={(event) => patchConfig(key, event.target.checked)}
-                                className="h-4 w-4 accent-blue-600"
+                        <section className="space-y-3">
+                          <div className="flex items-center gap-1 text-xs">
+                            <span>视觉</span>
+                            <InfoTip text="允许模型读取图片输入" />
+                            <div className="ml-auto">
+                              <Switch
+                                checked={Boolean(readNodeConfig(selectedNode).vision)}
+                                onChange={(next) => patchConfig('vision', next)}
                               />
-                            </label>
-                          ))}
-                        </section>
-
-                        <section>
-                          <div className="mb-2 flex items-center justify-between text-xs font-medium">
-                            <span>输出变量</span>
-                            <label className="flex items-center gap-1 text-[11px] font-normal text-zinc-400">
-                              结构化输出
-                              <input
-                                type="checkbox"
-                                checked={Boolean(readNodeConfig(selectedNode).structuredOutput)}
-                                onChange={(event) =>
-                                  patchConfig('structuredOutput', event.target.checked)
-                                }
-                                className="h-3 w-3 accent-blue-600"
-                              />
-                            </label>
+                            </div>
                           </div>
-                          <div className="space-y-1">
-                            {WORKFLOW_NODE_REGISTRY.llm.outputs.map((output) => (
-                              <div key={output.key} className="text-xs">
-                                <div className="font-mono">{output.key}</div>
-                                <div className="text-[10px] text-zinc-400">
-                                  {output.label} · {output.type}
-                                </div>
+
+                          <div className="flex items-center gap-1 text-xs">
+                            <span>启用推理标签分离</span>
+                            <InfoTip text="将模型的思考过程与最终回答分开输出" />
+                            <div className="ml-auto">
+                              <Switch
+                                checked={Boolean(readNodeConfig(selectedNode).reasoningEnabled)}
+                                onChange={(next) => patchConfig('reasoningEnabled', next)}
+                              />
+                            </div>
+                          </div>
+
+                          <details className="group">
+                            <summary className="flex cursor-pointer list-none items-center gap-1 text-xs">
+                              <span>输出变量</span>
+                              <span className="text-[10px] text-zinc-400 group-open:rotate-90">▶</span>
+                              <div
+                                className="ml-auto flex items-center gap-1"
+                                onClick={(event) => {
+                                  event.preventDefault();
+                                  event.stopPropagation();
+                                }}
+                              >
+                                <span>结构化输出</span>
+                                <InfoTip text="按结构化格式输出变量" />
+                                <Switch
+                                  checked={Boolean(readNodeConfig(selectedNode).structuredOutput)}
+                                  onChange={(next) => patchConfig('structuredOutput', next)}
+                                />
                               </div>
-                            ))}
-                          </div>
-                        </section>
+                            </summary>
+                            <div className="mt-2 space-y-2 rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+                              {WORKFLOW_NODE_REGISTRY.llm.outputs.map((output) => (
+                                <div key={output.key} className="text-xs">
+                                  <div className="font-mono">{output.key}</div>
+                                  <div className="text-[10px] text-zinc-400">
+                                    {output.label} · {output.type}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </details>
 
-                        <section>
-                          <div className="mb-2 text-xs font-medium">失败时重试</div>
                           {(() => {
                             const retry = (readNodeConfig(selectedNode).retry ?? {}) as {
                               enabled?: boolean;
                               maxAttempts?: number;
                               delayMs?: number;
                             };
+                            const enabled = Boolean(retry.enabled);
                             return (
-                              <div className="space-y-2 rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
-                                <label className="flex items-center justify-between text-xs">
-                                  启用重试
-                                  <input
-                                    type="checkbox"
-                                    checked={retry.enabled ?? true}
-                                    onChange={(event) =>
-                                      patchConfig('retry', {
-                                        ...retry,
-                                        enabled: event.target.checked,
-                                      })
-                                    }
-                                    className="h-4 w-4 accent-blue-600"
-                                  />
-                                </label>
-                                <label className="block text-xs">
-                                  最大重试次数：{retry.maxAttempts ?? 3}
-                                  <input
-                                    type="range"
-                                    min={1}
-                                    max={5}
-                                    value={retry.maxAttempts ?? 3}
-                                    onChange={(event) =>
-                                      patchConfig('retry', {
-                                        ...retry,
-                                        maxAttempts: Number(event.target.value),
-                                      })
-                                    }
-                                    className="mt-1 w-full accent-blue-600"
-                                  />
-                                </label>
-                                <label className="block text-xs">
-                                  重试间隔：{retry.delayMs ?? 1000} 毫秒
-                                  <input
-                                    type="range"
-                                    min={0}
-                                    max={5000}
-                                    step={100}
-                                    value={retry.delayMs ?? 1000}
-                                    onChange={(event) =>
-                                      patchConfig('retry', {
-                                        ...retry,
-                                        delayMs: Number(event.target.value),
-                                      })
-                                    }
-                                    className="mt-1 w-full accent-blue-600"
-                                  />
-                                </label>
-                              </div>
+                              <>
+                                <div className="flex items-center gap-1 text-xs">
+                                  <span>失败时重试</span>
+                                  <div className="ml-auto">
+                                    <Switch
+                                      checked={enabled}
+                                      onChange={(next) =>
+                                        patchConfig('retry', {
+                                          ...retry,
+                                          enabled: next,
+                                          maxAttempts: next ? (retry.maxAttempts ?? 3) : 1,
+                                        })
+                                      }
+                                    />
+                                  </div>
+                                </div>
+                                {enabled ? (
+                                  <div className="space-y-2 rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+                                    <label className="block text-xs">
+                                      最大重试次数：{retry.maxAttempts ?? 3}
+                                      <input
+                                        type="range"
+                                        min={1}
+                                        max={5}
+                                        value={retry.maxAttempts ?? 3}
+                                        onChange={(event) =>
+                                          patchConfig('retry', {
+                                            ...retry,
+                                            enabled: true,
+                                            maxAttempts: Number(event.target.value),
+                                          })
+                                        }
+                                        className="mt-1 w-full accent-blue-600"
+                                      />
+                                    </label>
+                                    <label className="block text-xs">
+                                      重试间隔：{retry.delayMs ?? 1000} 毫秒
+                                      <input
+                                        type="range"
+                                        min={0}
+                                        max={5000}
+                                        step={100}
+                                        value={retry.delayMs ?? 1000}
+                                        onChange={(event) =>
+                                          patchConfig('retry', {
+                                            ...retry,
+                                            enabled: true,
+                                            delayMs: Number(event.target.value),
+                                          })
+                                        }
+                                        className="mt-1 w-full accent-blue-600"
+                                      />
+                                    </label>
+                                  </div>
+                                ) : null}
+                              </>
                             );
                           })()}
-                        </section>
 
-                        <section>
-                          <div className="mb-2 text-xs font-medium">异常处理</div>
-                          <select
-                            value={String(readNodeConfig(selectedNode).errorStrategy ?? 'none')}
-                            onChange={(event) =>
-                              patchConfig('errorStrategy', event.target.value)
-                            }
-                            className="w-full rounded-lg border border-zinc-200 px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                          >
-                            <option value="none">无</option>
-                            <option value="fail-branch">走 fail 分支</option>
-                            <option value="default-value">使用默认值</option>
-                          </select>
+                          <div className="flex items-center gap-1 text-xs">
+                            <span>异常处理</span>
+                            <InfoTip text="节点执行失败时的处理策略" />
+                            <select
+                              value={String(readNodeConfig(selectedNode).errorStrategy ?? 'none')}
+                              onChange={(event) =>
+                                patchConfig('errorStrategy', event.target.value)
+                              }
+                              className="ml-auto w-28 rounded-lg border border-zinc-200 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                            >
+                              <option value="none">无</option>
+                              <option value="fail-branch">走 fail 分支</option>
+                              <option value="default-value">使用默认值</option>
+                            </select>
+                          </div>
                         </section>
                       </div>
                     ) : null}
@@ -2090,7 +2143,9 @@ export function WorkflowEditor({
                       </section>
                     ) : null}
 
-                    {selectedNode.data.nodeType !== 'start' && WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].inputSlots?.length ? (
+                    {selectedNode.data.nodeType !== 'start' &&
+                    selectedNode.data.nodeType !== 'llm' &&
+                    WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].inputSlots?.length ? (
                       <section>
                         <div className="mb-2 text-xs font-medium">输入绑定</div>
                         <div className="space-y-2">
@@ -2146,7 +2201,8 @@ export function WorkflowEditor({
                       </section>
                     ) : null}
 
-                    {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].declarableOutputs ? (
+                    {WORKFLOW_NODE_REGISTRY[selectedNode.data.nodeType].declarableOutputs &&
+                    selectedNode.data.nodeType !== 'llm' ? (
                       <section className="relative">
                         {selectedNode.data.nodeType === 'end' ? (
                           <>
@@ -2378,15 +2434,12 @@ export function WorkflowEditor({
                         {nextNodes(selectedNode.id).map(({ edge, node }) => (
                           <div
                             key={edge.id}
-                            className="flex items-center gap-2 rounded-lg border border-zinc-200 p-2 text-xs dark:border-zinc-800"
+                            className="flex items-center gap-2 rounded-lg border border-zinc-200 bg-zinc-50/60 p-2 text-xs dark:border-zinc-800"
                           >
-                            <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] text-blue-600 dark:bg-blue-950/30">
-                              {edge.sourceHandle ?? 'next'}
+                            <span className="flex h-6 w-6 items-center justify-center rounded bg-blue-600 text-[10px] text-white">
+                              {node ? WORKFLOW_NODE_REGISTRY[node.data.nodeType].label.slice(0, 1) : '·'}
                             </span>
-                            <span>{node?.data.label}</span>
-                            <span className="ml-auto text-zinc-400">
-                              {node ? WORKFLOW_NODE_REGISTRY[node.data.nodeType].label : ''}
-                            </span>
+                            <span className="truncate">{node?.data.label}</span>
                           </div>
                         ))}
                       </div>
@@ -2394,7 +2447,7 @@ export function WorkflowEditor({
                         <button
                           type="button"
                           onClick={addParallelNode}
-                          className="mt-2 w-full rounded-lg border border-dashed border-zinc-300 px-2 py-1.5 text-[11px] text-zinc-400 hover:border-blue-400 hover:text-blue-600 dark:border-zinc-700"
+                          className="mt-2 w-full rounded-lg bg-zinc-100 px-2 py-2 text-xs text-zinc-500 hover:bg-zinc-200 dark:bg-zinc-800 dark:hover:bg-zinc-700"
                         >
                           + 添加并行节点
                         </button>
