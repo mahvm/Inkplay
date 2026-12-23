@@ -325,6 +325,7 @@ export function WorkflowEditor({
     nodeId?: string;
   } | null>(null);
   const firstRender = useRef(true);
+  const nodeMoreRef = useRef<HTMLDivElement | null>(null);
 
   const selectedNode = nodes.find((node) => node.id === selectedId) ?? null;
   const selectedRunNode = runs[0]?.nodes.find((node) => node.nodeId === selectedId) ?? null;
@@ -352,6 +353,20 @@ export function WorkflowEditor({
   useEffect(() => {
     void loadRuns();
   }, [loadRuns]);
+
+  useEffect(() => {
+    if (!nodeMoreOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (
+        nodeMoreRef.current &&
+        !nodeMoreRef.current.contains(event.target as globalThis.Node)
+      ) {
+        setNodeMoreOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown, true);
+    return () => document.removeEventListener('mousedown', onPointerDown, true);
+  }, [nodeMoreOpen]);
 
   useEffect(() => {
     if (firstRender.current) {
@@ -1539,7 +1554,7 @@ export function WorkflowEditor({
                     className="mt-0.5 w-full border-b border-transparent bg-transparent text-xs text-zinc-400 outline-none focus:border-blue-500"
                   />
                 </div>
-                <div className="relative flex items-center gap-1">
+                <div ref={nodeMoreRef} className="relative flex items-center gap-1">
                   <button
                     type="button"
                     title="运行此步骤"
